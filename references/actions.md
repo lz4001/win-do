@@ -1,0 +1,48 @@
+# Win Do action 参考
+
+按需读取；SKILL.md 只留速查。
+
+| action | 参数 | 说明 |
+|---|---|---|
+| `windows` | `visibleOnly? app? title?` | 列窗口：hwnd/windowId/app/title/pid/exe/bounds/isOnScreen/minimized/foreground |
+| `monitors` | — | 显示器 bounds/workingArea/primary/deviceName |
+| `snapshot` | `hwnd maxElements? maxDepth? interactableOnly? find? root? depth? sinceSnapId?` | 窗口 UIA 树；返回 `snapId`/`snapshotId`/`tree`/`elements[{label,elementId,controlType,name,automationId}]`/`count`；`sinceSnapId` 返回 diff；`find` 正则过滤；`root` 子树；`interactableOnly:true` 只留带 patterns 节点 |
+| `screenshot` | `hwnd` 或 `fullScreen:true`；`region? [x,y,w,h] maxWidth? maxEdge?` | 存 `%LOCALAPPDATA%\win-do\shots\`；返回 `shotId/path/width/height/imageSize/scale/screenRect/bounds/regionApplied`；`scale`≈图像像素÷窗口物理像素；`space:"image"`+`shotId` 自动换算 |
+| `click` | `hwnd elementId+snapshotId` 或 `hwnd x+y`；`space? "image"/"screen"` `shotId?` `label?` `clickCount? mouseButton? modifiers? holdMs?` | 后台点击；默认 x/y 为窗口物理像素；`space:"image"` 配 `shotId` 按 scale/裁剪换算；`space:"screen"` 用屏幕绝对坐标 |
+| `hover` / `mouseMove` | `hwnd x+y` 或 `elementId+snapshotId` | 后台移动并播虚拟指针动画 |
+| `drag` | `hwnd fromX/fromY/toX/toY`（或 `relative`） | 后台拖拽并播拖拽动画 |
+| `scroll` | `hwnd x+y deltaLinesX? deltaLinesY?` | 滚动（系统输入，会短闪目标窗口前台） |
+| `type` / `typeText` | `hwnd text` | 文本输入（系统输入，短闪后还原） |
+| `key` / `pressKey` | `hwnd key modifiers?` | 按键（后台键盘消息，部分控件需先聚焦） |
+| `paste` | `hwnd text format?` | 粘贴（系统输入） |
+| `invoke` | `hwnd snapshotId elementId` | UIA Invoke |
+| `setValue` | `hwnd snapshotId elementId value` | UIA 赋值 |
+| `get` | `hwnd elementName` 或 `label+snapId`；`property?` | 读单个 UIA 属性，闭集：`value|bounds|name|enabled|patterns|automationId|offscreen|controlType|toggle|selected`；无 ValuePattern 时 value=null 并附 note |
+| `focus` | `hwnd elementName` 或 `label+snapId` | UIA SetFocus；重名 `ambiguous_target`，找不到 `unreachable` |
+| `wait` | `condition: element|window|idle`；`elementName? state? titleContains? idleMs? timeoutMs?` | 100ms 轮询，timeoutMs 默认 3000 上限 30000；失败返回 `{ok:false,code:"timeout",...}`（结果不是异常） |
+| `clipboard` | `op: read|write|clear`；`format? text|image`；`text?` `shotId?` | 静默读写剪贴板；文本上限 64KB；图片写需 `shotId`；审计只记长度 |
+| `window` | `op: min|rest|max|move|resize|topmost|get`；`x? y? width? height? topmost?` | Win32 窗口后台控制（不激活）；返回 bounds/visible/minimized/maximized/topmost |
+| `mouse` | `direction: down|up` `mouseButton: left|right|middle` `takeover:true` | 仅 L1：需 `policy=full` + `takeoverAllowed` + `mouseInjectAllowed` + 显式 `takeover:true` |
+| `handoff` | `op: hold|release|status`；`ttlMs? owner?` | 会话租约（1000–3600000ms，默认 600000）；`status` 返回剩余时长 |
+| `show` / `activate` | `hwnd` | 还原窗口 / 显式切前台（确认必要且用户允许时用） |
+| `openUrl` | `hwnd url newTab?` | 在指定浏览器窗口内新开标签打开 URL（Ctrl+T→Ctrl+L→输入→回车，只作用该 hwnd）；禁止 `Start-Process msedge <url>` |
+| `preview` | `hwnd? on? off?` | 单窗 AI 预览：`{"hwnd":"…"}` 切目标，`{"on":true}` 重开当前，`{"off":true}` 全关 |
+| `highlight` | `hwnd` 或 `off:true` | 非 wscall 执行器（本地 CDP 脚本）用的焦点高光入口；同步唯一高亮与预览；`--no-highlight` 可关 |
+| `status` | — | 桥、helper、动画器、预览窗、focus/queue/lease/policy/gates 状态 |
+| `sequence` | `steps:[...]`、`continueOnError?` | 批量串行，返回 `completed[{index,action}]` 与 `refusedAt`（首个失败步骤）；推荐写法 |
+| `actions` | `actions:[...]`、`continueOnError?` | 同批量的兼容别名，返回 `results` 数组 |
+| `launch` | `selector` 或 `app` | 启动已知应用；受 `appLaunchAllowed/appLaunchAllow` 约束 |
+
+## 动态浮层 / 自定义控件策略
+
+1. 常态不减速：普通点击走后台路径，不强制每步截图；只有动态浮层或结果未出现时才轻量确认一次。
+2. 同一坐标/同一后台点击最多 1 次；浮层被关或没变化立即换策略。
+3. 兜底最多两步：① 键盘（Tab/方向键/Enter 或直接改 URL/搜关键词）→ ② 短闪前台的系统输入（`typeText`/`scroll`/`pressKey`）并自动还原；选完立刻确认。
+4. 失败先 Esc/返回恢复页面；成功且可复用的多步流程写成配方，失败只提炼根因不写配方。
+5. 选品/表单优先用可验证字段直接缩小范围，不要在不生效的筛选项上反复点击；确认筛选未生效就换关键词/排序/手选。
+
+## 事件等待与失败码
+
+- 拒绝码：`invalid_argument` `policy_denied` `takeover_unavailable` `mouse_inject_unavailable` `app_launch_denied` `stale_snapshot` `stale_screenshot` `ambiguous_target` `unreachable` `window_unavailable` `timeout`。
+- 批量 `sequence` 每步都过策略门，`readonly` 下嵌套写动作会被逐项拒绝（不能借 `sequence` 绕过）。
+- 桥配置：`%LOCALAPPDATA%\win-do\policy.json` 改完下一次请求即生效；`audit.jsonl` 每次调用追加一行（文本只记长度不记内容）。环境变量 `WIN_DO_IDLE_MS`（默认 600000）、`WIN_DO_SOFT_IDLE_MS`（默认 20000）、`WIN_DO_NO_IDLE=1` 可用于测试。

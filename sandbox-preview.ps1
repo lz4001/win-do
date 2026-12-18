@@ -109,7 +109,21 @@ $form.Add_Paint({
 $form.KeyPreview = $true
 $form.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $form.Close() } })
 $form.Add_Shown({ $form.Activate(); $form.Focus() })
+# Allow sandboxd to close this static preview when a new session starts or finish ok runs.
+$stopFlag = Join-Path $env:LOCALAPPDATA "win-do\sandbox_static_stop.txt"
+$stopTimer = New-Object System.Windows.Forms.Timer
+$stopTimer.Interval = 300
+$stopTimer.Add_Tick({
+  try {
+    if (Test-Path -LiteralPath $stopFlag) {
+      $stopTimer.Stop()
+      $form.Close()
+    }
+  } catch {}
+})
+$stopTimer.Start()
 [void]$form.ShowDialog()
+$stopTimer.Stop()
 if ($img -ne $null) { try { $img.Dispose() } catch {} }
 # Cleanup after the user closes this preview: delete isolated-session screenshots + state.
 try {
@@ -122,4 +136,6 @@ try {
     Remove-Item -LiteralPath $shotsFile -Force -ErrorAction SilentlyContinue
   }
   if (Test-Path -LiteralPath $StateFile) { Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue }
+  Remove-Item -LiteralPath $stopFlag -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "win-do\sandbox_static_pid.txt") -Force -ErrorAction SilentlyContinue
 } catch {}

@@ -4,7 +4,7 @@
 用法:
   python recipes.py list
   python recipes.py match "淘宝 帮我加购物车"
-  python recipes.py show taobao-add-to-cart
+  python recipes.py show taobao-edge-cart
 """
 import json
 import os
@@ -14,7 +14,7 @@ from pathlib import Path
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-RECIPES_DIR = Path(os.environ.get("WIN_DO_RECIPES", Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "win-do" / "recipes"))
+RECIPES_DIR = Path(os.environ.get("WIN_DO_RECIPES", Path(__file__).resolve().parent / "recipes"))
 INDEX = RECIPES_DIR / "index.json"
 
 

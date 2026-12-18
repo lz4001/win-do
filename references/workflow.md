@@ -7,7 +7,7 @@
 ## 运行
 
 ```powershell
-$root = 'C:\Users\liyue\AppData\Local\Doubao\User Data\Default\.doubao\agent_mode\workspace\.user_skills\win-do'
+$root = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\.user_skills\win-do"
 node "$root\bin\browser-run.mjs" "$root\workflows\taobao-cart.mjs" --launch --port 9222 `
   --arg keyword 打印机 --arg min 500 --arg max 1000 --arg count 5 --arg mode search
 ```
