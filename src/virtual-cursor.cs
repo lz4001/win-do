@@ -15,8 +15,11 @@ using System.Threading;
 
 class VirtualCursorApp
 {
-    const int W = 112, H = 112;
-    const int OX = 38, OY = 38;          // hotspot position inside the overlay window
+    // 画布放大到 192，给指针身后约 80px 的残光拖尾留出空间（热点仍在 OX/OY）。
+    const int W = 192, H = 192;
+    const int OX = 80, OY = 80;          // hotspot position inside the overlay window
+    const double TRAIL_LIFE = 560.0;     // 残光寿命 ms
+    const int TRAIL_MAX = 96;
     const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40, SWP_HIDEWINDOW = 0x80;
     static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
@@ -183,6 +186,26 @@ class VirtualCursorApp
             if (id >= 0) Send("{\"id\":" + id + ",\"ok\":true}");
             return;
         }
+        // 基点定位：窗口刚接管时指针直接出现在窗口中心，不做滑动、不播特效，之后原地不动。
+        if (op == "place")
+        {
+            double qx, qy;
+            if (!HasNum(line, "x", out qx) || !HasNum(line, "y", out qy)) { if (id >= 0) Send("{\"id\":" + id + ",\"ok\":false}"); return; }
+            double pnow = clock.Elapsed.TotalMilliseconds;
+            if (seg != null)
+            {
+                int oldId = seg.id;
+                seg = null;
+                if (oldId >= 0) Send("{\"id\":" + oldId + ",\"ok\":true,\"superseded\":true}");
+            }
+            drag = null;
+            curX = qx; curY = qy; hasPos = true; alpha = 1f; forceHidden = false; lastPointAt = pnow;
+            ripples.Clear(); trail.Clear(); pressStart = -1e9;
+            EnsureShown(pnow);
+            Step();
+            if (id >= 0) Send("{\"id\":" + id + ",\"ok\":true,\"placed\":true}");
+            return;
+        }
         if (op != "point") { if (id >= 0) Send("{\"id\":" + id + ",\"ok\":true}"); return; }
 
         double x, y;
@@ -333,11 +356,12 @@ class VirtualCursorApp
         for (int i = ripples.Count - 1; i >= 0; i--)
             if (now - ripples[i].start - ripples[i].delay > 430) ripples.RemoveAt(i);
         for (int i = trail.Count - 1; i >= 0; i--)
-            if (now - trail[i].at > 240) trail.RemoveAt(i);
+            if (now - trail[i].at > TRAIL_LIFE) trail.RemoveAt(i);
         if (pressStart > 0 && now - pressStart > 220 && drag == null) pressStart = -1e9;
 
-        bool idleExpired = (now - lastPointAt > 30000);
-        bool wantVisible = hasPos && !forceHidden && !idleExpired;
+        // 指针不再按时间自动消失：窗口接管期间一直可见并停在基点/最后点击点，
+        // 只有 hide（结束接管/清高光）或进程退出才隐藏。
+        bool wantVisible = hasPos && !forceHidden;
         if (wantVisible)
         {
             if (alpha < 1f) alpha = (float)Math.Min(1.0, alpha + dt / 70.0);
@@ -363,11 +387,11 @@ class VirtualCursorApp
 
     void SampleTrail(double now)
     {
-        if (now - lastTrailAt < 16) return;
+        if (now - lastTrailAt < 9) return;
         lastTrailAt = now;
         TrailDot d = new TrailDot(); d.x = curX; d.y = curY; d.at = now;
         trail.Add(d);
-        if (trail.Count > 16) trail.RemoveAt(0);
+        while (trail.Count > TRAIL_MAX) trail.RemoveAt(0);
     }
 
     void HideOverlay()
@@ -401,17 +425,54 @@ class VirtualCursorApp
 
         rg.Clear(Color.FromArgb(0, 0, 0, 0));
 
-        // --- motion trail (subtle blue comet tail) ---
-        for (int i = 0; i < trail.Count; i++)
+        // --- 残光拖尾：沿轨迹画一条由粗到细、由亮到灭的蓝色光带（外层柔光 + 内层亮芯）---
+        // 与 Codex 电脑操控光标的残光同色系（accent #339cff），停止移动后约 0.55s 自然消散。
+        if (trail.Count > 0)
         {
-            TrailDot d = trail[i];
-            float age = (float)((now - d.at) / 240.0);
-            if (age < 0 || age >= 1) continue;
-            float tx = TX(d.x, baseX), ty = TY(d.y, baseY);
-            float rad = 2.3f * (1f - age * 0.72f);
-            int ta = ClampA((int)(78 * (1f - age) * (1f - age) * a));
-            using (SolidBrush b = new SolidBrush(Color.FromArgb(ta, 96, 176, 255)))
-                rg.FillEllipse(b, tx - rad, ty - rad, rad * 2, rad * 2);
+            using (Pen outer = new Pen(Color.FromArgb(255, 51, 156, 255)))
+            using (Pen core = new Pen(Color.FromArgb(255, 214, 240, 255)))
+            {
+                outer.StartCap = LineCap.Round; outer.EndCap = LineCap.Round; outer.LineJoin = LineJoin.Round;
+                core.StartCap = LineCap.Round; core.EndCap = LineCap.Round; core.LineJoin = LineJoin.Round;
+                for (int i = 0; i < trail.Count; i++)
+                {
+                    TrailDot d = trail[i];
+                    float age = (float)((now - d.at) / TRAIL_LIFE);
+                    if (age < 0f) age = 0f;
+                    if (age >= 1f) continue;
+                    // 头部（age 小）是一条“光点”；老点只作为细线节点，不再画圆点造成颗粒感
+                    float tx = TX(d.x, baseX), ty = TY(d.y, baseY);
+                    // 相邻点之间的连线：用较新的一端决定线宽/亮度
+                    if (i + 1 < trail.Count)
+                    {
+                        TrailDot e = trail[i + 1];
+                        float ageE = (float)((now - e.at) / TRAIL_LIFE);
+                        if (ageE < 1f)
+                        {
+                            float fade = (float)Math.Pow(1f - ageE, 1.7);
+                            float wOuter = 1.0f + 9.5f * fade;
+                            float ex = TX(e.x, baseX), ey = TY(e.y, baseY);
+                            outer.Width = wOuter;
+                            outer.Color = Color.FromArgb(ClampA((int)(92 * fade * fade * a)), 51, 156, 255);
+                            rg.DrawLine(outer, tx, ty, ex, ey);
+                            float wCore = 0.6f + 3.2f * fade;
+                            core.Width = wCore;
+                            core.Color = Color.FromArgb(ClampA((int)(185 * fade * fade * a)), 214, 240, 255);
+                            rg.DrawLine(core, tx, ty, ex, ey);
+                        }
+                    }
+                    // 头部光点：只给最新的 1~2 个点画亮芯柔光，避免整条尾巴出现“串珠”颗粒
+                    float ageHead = (float)Math.Pow(1f - age, 3.0);
+                    if (i >= trail.Count - 2 && ageHead > 0.02f)
+                    {
+                        float hr = 3.2f * ageHead + 1.2f;
+                        using (SolidBrush hb = new SolidBrush(Color.FromArgb(ClampA((int)(110 * ageHead * a)), 51, 156, 255)))
+                            rg.FillEllipse(hb, tx - hr * 2.1f, ty - hr * 2.1f, hr * 4.2f, hr * 4.2f);
+                        using (SolidBrush cb = new SolidBrush(Color.FromArgb(ClampA((int)(220 * ageHead * a)), 230, 246, 255)))
+                            rg.FillEllipse(cb, tx - hr, ty - hr, hr * 2, hr * 2);
+                    }
+                }
+            }
         }
 
         // --- breathing glow halo ---

@@ -434,6 +434,7 @@ class VirtualCursor {
     this.errTail = '';
     this.lastErrorLog = 0;
     this.lastMoveMs = 0;
+    this.baseHwnd = ''; // 指针基点所在的目标窗口（换目标才重新落到窗口中心）
   }
 
   isRunning() { return !!this.proc && !this.proc.killed; }
@@ -536,7 +537,28 @@ class VirtualCursor {
     return this.request(fields, timeoutMs);
   }
 
+  // 瞬间落位（不做滑动动画）：窗口刚被接管时把指针放在窗口中心当基点。
+  place(row, x, y) {
+    const b = row && row.bounds ? row.bounds : { x: 0, y: 0 };
+    const sx = Math.round((Number(b.x) || 0) + x), sy = Math.round((Number(b.y) || 0) + y);
+    return this.request({ op: 'place', x: sx, y: sy }, 1500);
+  }
+
+  // 每个目标窗口一个基点：第一次接管某窗口时指针出现在窗口中心；
+  // 之后只有点击/拖拽才会移动它，不点击就原地不动。
+  ensureBase(row) {
+    if (!row || !row.bounds) return Promise.resolve({ ok: false });
+    const id = String(row.hwnd || row.windowId || '');
+    if (!id || this.baseHwnd === id) return Promise.resolve({ ok: true, kept: true });
+    this.baseHwnd = id;
+    const b = row.bounds;
+    const cx = Math.max(1, Math.round((Number(b.width) || 0) / 2));
+    const cy = Math.max(1, Math.round((Number(b.height) || 0) / 2));
+    return this.place(row, cx, cy);
+  }
+
   hide() {
+    this.baseHwnd = '';
     if (!this.isRunning()) return Promise.resolve();
     return this.request({ op: 'hide' }, 1000);
   }
@@ -650,7 +672,10 @@ class PreviewManager {
         this.entry = null;
         // User clicked the window close button. Do not reopen for this same
         // target until an explicit preview open or a switch to another window.
-        if (!entry.stopping) this.closedHwnd = hwnd;
+        if (!entry.stopping) {
+          this.closedHwnd = hwnd;
+          try { if (this.onUserClose) this.onUserClose(hwnd); } catch {}
+        }
       }
     });
     proc.on('error', err => {
@@ -757,6 +782,39 @@ let idleHandled = false;
 const NO_IDLE = !!process.env.WIN_DO_NO_IDLE; // test mode: keep preview/highlight alive
 const SOFT_IDLE_MS = NO_IDLE ? 24 * 3600 * 1000 : Number(process.env.WIN_DO_SOFT_IDLE_MS || 20000);
 const DETACHED_IDLE_MS = NO_IDLE ? 24 * 3600 * 1000 : Number(process.env.WIN_DO_DETACHED_IDLE_MS || 120000);
+
+// ---- 接管态：预览窗 + 钴蓝高光 + 指针基点都跟着「当前接管的目标窗口」 ----------
+// 任何针对某窗口的动作（点击/输入/截图/snapshot/pageText/openUrl…）都算接管它：
+// 立刻亮高光、起/切预览窗、把指针放到窗口中心基点。接管期间用心跳续着高光与预览
+// （不让 60s 淡出 / 20s 空闲把它们灭掉），直到显式释放：highlight off、preview off（全关）、
+// 用户亲手关掉预览窗、切到别的窗口（presentTarget 换目标）、或桥退出。
+let activeRow = null;
+let activeBeat = null;
+const ACTIVE_BEAT_MS = 8000;
+function presentTarget(row) {
+  if (!row || !(row.hwnd || row.windowId)) return;
+  activeRow = row;
+  try { previews.touch(row); } catch {}
+  try { cursor.ensureBase(row); } catch {}
+  animator.focus(row.windowId).catch(() => {});
+  if (!activeBeat) {
+    activeBeat = setInterval(() => {
+      if (shuttingDown || !activeRow) return;
+      animator.focus(activeRow.windowId).catch(() => {});
+      try { previews.touch(activeRow); } catch {}
+    }, ACTIVE_BEAT_MS);
+    if (activeBeat.unref) activeBeat.unref();
+  }
+}
+function releaseTarget() {
+  activeRow = null;
+  try { if (activeBeat) { clearInterval(activeBeat); activeBeat = null; } } catch {}
+  try { animator.clear().catch(() => {}); } catch {}
+  try { cursor.hide().catch(() => {}); } catch {}
+}
+previews.onUserClose = (hwnd) => {
+  if (activeRow && String(activeRow.hwnd) === String(hwnd)) releaseTarget();
+};
 
 function clearNativeCaches() {
   appCache.clear();
@@ -1153,11 +1211,8 @@ async function windowCall(row, method, params, args = {}, pointerMethod = false)
   await getAppForRow(row);
   if (params.appHandle === undefined) params.appHandle = row.appHandle;
   const fallback = pointerMethod ? fallbackPointer(method, args) : null;
-  if (row.isOnScreen) previews.touch(row);
-  // Light the target border BEFORE the action is dispatched, so the window is
-  // already highlighted while it is being operated on (DSH lights on settle,
-  // we do both pre and post settle to keep the outline attached to new bounds).
-  animator.focus(row.windowId).catch(() => {});
+  // 接管即亮：预览窗 + 钴蓝高光 + 指针基点（窗口中心），动作开始前就到位。
+  presentTarget(row);
   const sysTouch = isSystemTouch(method, args);
   let prevFg = '';
   if (sysTouch) prevFg = await getForegroundHwnd();
@@ -1167,21 +1222,26 @@ async function windowCall(row, method, params, args = {}, pointerMethod = false)
     result = await helper.call(method, params, {
       prepare: !!pointerMethod,
       onPrepare: pointerMethod ? async (frame) => {
+        // 只有「点击 / 拖动」才移动指针到操作点；悬停、滚动、UIA 激活/赋值都不动指针。
+        if (method !== 'click' && method !== 'drag') return;
         let ptr = frame && frame.pointer ? frame.pointer : null;
         if (!ptr) ptr = fallback;
-        if (ptr) await cursor.point(row, ptr, 6000);
+        if (!ptr || typeof ptr.x !== 'number' || typeof ptr.y !== 'number') return;
+        if (!ptr.gesture || typeof ptr.gesture !== 'object') {
+          ptr = Object.assign({}, ptr, method === 'click'
+            ? { gesture: { kind: 'click', count: Number(args.clickCount) || 1, holdMs: Number(args.holdMs) || 0 } }
+            : { gesture: { kind: 'move' } });
+        }
+        await cursor.point(row, ptr, 6000);
       } : undefined,
     });
   } catch (e) {
     guiBusy--;
     if (sysTouch && prevFg) { await returnFocus(row, prevFg); armForegroundGuard(row, prevFg); }
-    // DSH lights the border once an operation settles, even on failure.
-    animator.focus(row.windowId).catch(() => {});
     throw e;
   }
   guiBusy--;
   if (sysTouch && prevFg) { await returnFocus(row, prevFg); armForegroundGuard(row, prevFg); }
-  animator.focus(row.windowId).catch(() => {});
   return result;
 }
 
@@ -1333,7 +1393,7 @@ async function handleActionInner(args) {
       // window the agent last touched (or the largest/foreground window) into a fixed file.
       try {
         const rows = (await enumerateWindows(true)).filter(r => r && r.isOnScreen !== false && (r.title || r.app));
-        if (!rows.length) return { ok: true, empty: true, ts: Date.now() };
+        if (!rows.length) return { ok: true, empty: true, active: !!activeRow, ts: Date.now() };
         let row = rows.find(r => sandboxLastHwnd && String(r.hwnd) === sandboxLastHwnd);
         if (!row) row = rows.find(r => r.foreground);
         if (!row) row = rows.slice().sort((a, b) => ((b.bounds?.width || 0) * (b.bounds?.height || 0)) - ((a.bounds?.width || 0) * (a.bounds?.height || 0)))[0];
@@ -1352,9 +1412,9 @@ async function handleActionInner(args) {
           const pc = await nativeCall(['printshot', String(row.hwnd), tmpFile, '520', '520']);
           got = !!(pc && pc.ok);
         }
-        if (!got) return { ok: false, error: 'capture failed', title: row.title || row.app || '' };
+        if (!got) return { ok: false, error: 'capture failed', active: !!activeRow, title: row.title || row.app || '' };
         try { fs.renameSync(tmpFile, outFile); } catch { try { fs.copyFileSync(tmpFile, outFile); fs.unlinkSync(tmpFile); } catch {} }
-        return { ok: true, path: outFile, hwnd: String(row.hwnd), title: row.title || row.app || '', ts: Date.now() };
+        return { ok: true, path: outFile, hwnd: String(row.hwnd), title: row.title || row.app || '', active: !!activeRow, ts: Date.now() };
       } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
     }
     case 'screenshot': {
@@ -1463,7 +1523,7 @@ async function handleActionInner(args) {
       const p = buildWindowActionParams(row, args);
       if (args.elementId) { if (!args.snapshotId) throw new Error('elementId 需要 snapshotId'); }
       else if (typeof args.x !== 'number' || typeof args.y !== 'number') throw new Error('hover 需要 x/y');
-      const res = await windowCall(row, 'mouseMove', p, args, true);
+      const res = await windowCall(row, 'mouseMove', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'drag': {
@@ -1479,7 +1539,7 @@ async function handleActionInner(args) {
       if (typeof args.x !== 'number' || typeof args.y !== 'number') throw new Error('scroll 需要 x/y');
       p.deltaLinesX = args.deltaLinesX || 0;
       p.deltaLinesY = args.deltaLinesY || 0;
-      const res = await windowCall(row, 'scroll', p, args, true);
+      const res = await windowCall(row, 'scroll', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'type':
@@ -1517,14 +1577,14 @@ async function handleActionInner(args) {
       const row = await rowCache();
       if (!args.snapshotId || !args.elementId) throw new Error('invoke 需要 snapshotId + elementId');
       const p = buildWindowActionParams(row, args);
-      const res = await windowCall(row, 'invoke', p, args, true);
+      const res = await windowCall(row, 'invoke', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'setValue': {
       const row = await rowCache();
       if (!args.snapshotId || !args.elementId || args.value === undefined) throw new Error('setValue 需要 snapshotId + elementId + value');
       const p = buildWindowActionParams(row, args);
-      const res = await windowCall(row, 'setValue', p, args, true);
+      const res = await windowCall(row, 'setValue', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'activate': {
@@ -1532,7 +1592,7 @@ async function handleActionInner(args) {
       const prevFg = await getForegroundHwnd();
       const res = await helper.call('activate', { appHandle: row.appHandle });
       const w = (res && res.windowId) || row.windowId;
-      animator.focus(w).catch(() => {});
+      presentTarget(row);
       await returnFocus(row, prevFg); // hand the foreground back to the user
       armForegroundGuard(row, prevFg);
       return { ok: true, result: res };
@@ -1543,7 +1603,7 @@ async function handleActionInner(args) {
       const p = { appHandle: row.appHandle, windowId: row.windowId };
       const res = await helper.call('show', p);
       const w = (res && res.windowId) || row.windowId;
-      animator.focus(w).catch(() => {});
+      presentTarget(row);
       await returnFocus(row, prevFg); // show must not steal focus
       armForegroundGuard(row, prevFg);
       return { ok: true, result: res };
@@ -1658,7 +1718,7 @@ async function handleActionInner(args) {
       if (!query) throw fail('invalid_argument', 'focus needs elementName or label+snapId');
       const res = await nativeCall(['focus', row.windowId, query]);
       if (!res.ok) throw fail(res.code || 'action_failed', res.error || 'focus failed');
-      animator.focus(row.windowId).catch(() => {});
+      presentTarget(row);
       return Object.assign({ windowId: row.windowId }, res);
     }
     case 'wait': {
@@ -1750,6 +1810,7 @@ async function handleActionInner(args) {
       // 不发任何按键、不碰剪贴板、不改选区、不抢前台。比「截图 + 视觉识别」快
       // 且没有副作用；读不到就如实报 no_text（改用 screenshot），绝不退回 Ctrl+A。
       const row = await rowCache();
+      presentTarget(row);
       const maxLen = Math.max(500, Math.min(60000, Number(args.maxLength) > 0 ? Math.trunc(Number(args.maxLength)) : 16000));
       let res;
       try {
@@ -1785,7 +1846,7 @@ async function handleActionInner(args) {
       if (target === 'max') { argv[1] = 'max'; }
       const res = await nativeCall(argv);
       if (!res.ok) throw fail(res.code || 'window_unavailable', res.error || 'window op failed');
-      if (op !== 'get' && op !== 'min') animator.focus(row.windowId).catch(() => {});
+      if (op !== 'get' && op !== 'min') presentTarget(row);
       return Object.assign({ op }, res);
     }
     case 'mouse': {
@@ -1815,19 +1876,19 @@ async function handleActionInner(args) {
       // keep the same single-window cobalt border + preview as normal window actions.
       if (args.off) {
         try { previews.stopAll(); } catch {}
-        try { await animator.clear(); } catch {}
+        releaseTarget();
         return { ok: true, off: true, previews: previews.activeHwnds() };
       }
       if (!args.hwnd) throw fail('invalid_argument', 'highlight requires hwnd or off:true');
       const row = await findWindow(args.hwnd, true);
       previews.open(row);
-      try { await animator.focus(row.windowId); } catch {}
+      presentTarget(row);
       return { ok: true, hwnd: String(row.hwnd), windowId: row.windowId, previews: previews.activeHwnds() };
     }
     case 'preview': {
       if (args.off) {
         if (args.hwnd) previews.closeHwnd(args.hwnd);
-        else previews.closeAllForUser();
+        else { previews.closeAllForUser(); releaseTarget(); }
         return { ok: true, previews: previews.activeHwnds() };
       }
       if (args.hwnd || args.on) {
@@ -1838,6 +1899,7 @@ async function handleActionInner(args) {
           row = await rowCache();
         }
         previews.open(row);
+        presentTarget(row);
         return { ok: true, previews: previews.activeHwnds() };
       }
       return { ok: true, previews: previews.activeHwnds() };
@@ -1945,6 +2007,7 @@ async function shutdown(reason) {
   shuttingDown = true;
   log('[shutdown]', reason || '');
   try { stopFgGuard(); } catch {}
+  try { if (activeBeat) { clearInterval(activeBeat); activeBeat = null; } activeRow = null; } catch {}
   try { if (winenumPipe) winenumPipe.kill(); } catch {}
   try { previews.stopAll(); } catch {}
   try { await cursor.close(); } catch {}
@@ -2028,11 +2091,13 @@ function startServer() {
     if (shuttingDown) return;
     const now = Date.now();
     if (!idleHandled && now - lastActivity > SOFT_IDLE_MS) {
-      // No request for a while: assume the task was interrupted/finished.
-      // Clear the highlight overlay and close the preview window.
+      // 没有新请求：若当前仍处于「接管态」（activeRow 在），高光/预览/指针由心跳续着，
+      // 直到桥空闲退出或显式释放；没有接管目标时才兜底清一次残留。
       idleHandled = true;
-      if (animator.isRunning()) animator.clear().catch(() => {});
-      if (cursor.isRunning()) cursor.hide().catch(() => {});
+      if (!activeRow) {
+        if (animator.isRunning()) animator.clear().catch(() => {});
+        if (cursor.isRunning()) cursor.hide().catch(() => {});
+      }
     }
     previews.cleanupIdle(now, SOFT_IDLE_MS, DETACHED_IDLE_MS);
     if (now - lastActivity > IDLE_MS) shutdown('idle');

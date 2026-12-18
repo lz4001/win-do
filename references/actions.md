@@ -9,7 +9,7 @@
 | `snapshot` | `hwnd maxElements? maxDepth? interactableOnly? find? root? depth? sinceSnapId?` | 窗口 UIA 树；返回 `snapId`/`snapshotId`/`tree`/`elements[{label,elementId,controlType,name,automationId}]`/`count`；`sinceSnapId` 返回 diff；`find` 正则过滤；`root` 子树；`interactableOnly:true` 只留带 patterns 节点 |
 | `screenshot` | `hwnd` 或 `fullScreen:true`；`region? [x,y,w,h] maxWidth? maxEdge?` | 存 `%LOCALAPPDATA%\win-do\shots\`；返回 `shotId/path/width/height/imageSize/scale/screenRect/bounds/regionApplied`；`scale`≈图像像素÷窗口物理像素；`space:"image"`+`shotId` 自动换算 |
 | `click` | `hwnd elementId+snapshotId` 或 `hwnd x+y`；`space? "image"/"screen"` `shotId?` `label?` `clickCount? mouseButton? modifiers? holdMs?` | 后台点击；默认 x/y 为窗口物理像素；`space:"image"` 配 `shotId` 按 scale/裁剪换算；`space:"screen"` 用屏幕绝对坐标 |
-| `hover` / `mouseMove` | `hwnd x+y` 或 `elementId+snapshotId` | 后台移动并播虚拟指针动画 |
+| `hover` / `mouseMove` | `hwnd x+y` 或 `elementId+snapshotId` | 后台移动（不移动虚拟指针，指针只在点击/拖拽时移动） |
 | `drag` | `hwnd fromX/fromY/toX/toY`（或 `relative`） | 后台拖拽并播拖拽动画 |
 | `scroll` | `hwnd x+y deltaLinesX? deltaLinesY?` | 滚动（系统输入，会短闪目标窗口前台） |
 | `type` / `typeText` | `hwnd text` | 文本输入（系统输入，短闪后还原） |
@@ -42,6 +42,15 @@
 4. 失败先 Esc/返回恢复页面；成功且可复用的多步流程写成配方，失败只提炼根因不写配方。
 5. 选品/表单优先用可验证字段直接缩小范围，不要在不生效的筛选项上反复点击；确认筛选未生效就换关键词/排序/手选。
 
+## 虚拟指针与接管高光（presentTarget）
+
+- **接管即亮**：任何会接触目标窗口的动作（`click`/`drag`/`hover`/`scroll`/`invoke`/`setValue`/`pageText`/`focus`/`screenshot`/`snapshot` 等走窗口的调用，以及 `show`/`activate`/`window`/`highlight`/`preview`）都会进入「接管态」：立刻给目标窗口亮钴蓝高光边框并弹出预览窗（隔离桌面模式下由 `preview-host --mode sandbox` 的预览窗画蓝色高亮边框，因为隔离桌面里的动画器用户看不见）。`liveframe` 返回 `active:true/false` 告诉预览宿主当前是否处于接管态。`highlight {"off":true}` / `preview {"off":true}` / 用户手动关闭正在接管的预览窗 / 桥空闲退出 时释放接管态（清高光、关预览、隐藏指针）。
+- **心跳续亮**：接管态期间桥每 8 秒对当前目标重发一次高光/预览心跳，不会因为模型思考间隔把高光淡掉；空闲自动清理在接管态下不生效（只有非接管态才按软空闲兜底）。
+- **指针基点**：窗口刚被接管（或切换到新窗口目标）时，虚拟指针立即出现在该窗口**中心**作为基点（`place`，无滑动动画），之后原地不动。
+- **只在点击时移动**：只有 `click`/`drag` 才带坐标移动指针——沿弧线滑到点击/拖拽起点，落点与真实点击位置一致；`hover`/`mouseMove`/`scroll`/`invoke`/`setValue` 等非点击动作不会把指针拉走。元素级 `click elementId` 尽量按元素中心移动指针，取不到坐标时不动。
+- **不自动消失**：指针不再 30 秒自动隐藏，也不会被 20 秒空闲清掉；接管期间一直可见，直到释放接管态或窗口被隐藏。指针是置顶点击穿透的分层窗口，不抢焦点、不移动真实鼠标；`--capture` 启动参数下允许被截图（调试用），默认 `WDA_EXCLUDEFROMCAPTURE`。
+- **残光拖尾**：指针移动时身后带一道与 Codex 电脑操控光标同色系（#339cff）的蓝色残光——外层柔光带 + 内层亮芯，头部为亮点，由粗到细，停下后约 0.55 秒自然消散。覆盖层 192×192（热点 80,80）以容纳拖尾。
+
 ## 前台归还（foreground return）
 
 标准：**谁抢走的不重要，动作结束必须把前台还给「操作前用户正在用的那个窗口」**（`prevFg`）。
@@ -55,4 +64,4 @@
 
 - 拒绝码：`invalid_argument` `policy_denied` `takeover_unavailable` `mouse_inject_unavailable` `app_launch_denied` `stale_snapshot` `stale_screenshot` `ambiguous_target` `unreachable` `window_unavailable` `timeout`。
 - 批量 `sequence` 每步都过策略门，`readonly` 下嵌套写动作会被逐项拒绝（不能借 `sequence` 绕过）。
-- 桥配置：`%LOCALAPPDATA%\win-do\policy.json` 改完下一次请求即生效；`audit.jsonl` 每次调用追加一行（文本只记长度不记内容）。环境变量 `WIN_DO_IDLE_MS`（默认 600000）、`WIN_DO_SOFT_IDLE_MS`（默认 20000）、`WIN_DO_NO_IDLE=1` 可用于测试。
+- 桥配置：`%LOCALAPPDATA%\win-do\policy.json` 改完下一次请求即生效；`audit.jsonl` 每次调用追加一行（文本只记长度不记内容）。环境变量 `WIN_DO_IDLE_MS`（默认 600000）、`WIN_DO_SOFT_IDLE_MS`（默认 20000，仅非接管态兜底）、`WIN_DO_NO_IDLE=1` 可用于测试。

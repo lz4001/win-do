@@ -2,6 +2,13 @@
 
 ## 未发布（累积中，发版时统一升 VERSION）
 
+### 虚拟指针行为重做 + 接管即亮高光/预览 + 残光拖尾
+- `src/virtual-cursor.cs`：新增 `place` 操作（窗口接管时指针直接落在窗口中心作基点，无滑动）；删除 30 秒空闲自动隐藏（`wantVisible = hasPos && !forceHidden`），指针只由 `hide`/退出隐藏。新增蓝色残光拖尾：外层柔光带 + 内层亮芯 + 头部亮点，沿轨迹由粗到细、停下后约 0.55s 消散，色系同 Codex 电脑操控光标（#339cff）；覆盖层放大到 192×192（热点 80,80）容纳拖尾。
+- `server.mjs`：新增接管态 `presentTarget`/`releaseTarget` + 8 秒心跳（`ACTIVE_BEAT_MS`）。凡接触目标窗口的调用（`windowCall` 全系动作、`pageText`、`focus`、`show`/`activate`/`window`、`highlight`、`preview`）立即亮高光并弹预览，不再只有坐标/写动作才亮；接管期间心跳续亮，模型思考 20 秒不再熄灭；软空闲清理仅在非接管态兜底。`liveframe` 返回 `active`；用户手动关闭正在接管的预览窗即释放接管态。
+- 指针移动收窄：`windowCall` 的 `onPrepare` 只在 `click`/`drag` 时移动指针（缺 gesture 时补 click）；`hover`/`mouseMove`/`scroll`/`invoke`/`setValue` 的 `pointerMethod` 改 false，不再把指针拉来拉去。
+- `src/preview-host.cs`：沙箱预览宿主 `WinDoSbxPreview` 读取 `liveframe.active`，接管态时在预览窗绘制钴蓝高光描边（隔离桌面内用户看不到动画器边框，由预览窗承担“正在操作哪项工作”的提示）。
+- 起因：用户反馈指针时而乱跑、时而消失，高光亮灭时机违背直觉（打开页面时应当马上亮，并且不管操作的是浏览器、控制面板还是别的软件都要亮）。
+
 ### 前台归还重做（按「还回用户操作前的窗口」标准） + 提速
 - `server.mjs`：`restoreOnlyIfOurs` → `returnFocus` + 4.2 秒延迟守卫 `armForegroundGuard`。判定「是不是我们抢的前台」从「必须是目标窗口树」放宽为「目标窗口树 / 同 pid 的兄弟窗口 / 预览窗」；归还尝试 5 次×70ms；新标签加载、刷新、浏览器自己 Activate 这类晚几百毫秒才发生的抢前台，由守卫每 130ms 盯一眼再还（守卫只认目标窗口树/预览窗）；动作执行中（`guiBusy`）守卫不插手；用户自己切走的（前台不沾边）永远不动。
 - `src/winenum.cs`：`--serve` 管道新增 `idle`（`GetLastInputInfo`）与 `pid <hwnd>` 两条快命令，供归还逻辑 1ms 级查询。

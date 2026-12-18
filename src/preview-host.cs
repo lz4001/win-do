@@ -1322,6 +1322,7 @@ public class SbxFeed
     byte[] data = null;
     string title = "";
     string status = "连接隔离桌面中…";
+    bool active = false;
     public int Version = 0;
 
     public SbxFeed(int p, string lp, string sp) { port = p; livePath = lp; stopPath = sp; }
@@ -1329,9 +1330,9 @@ public class SbxFeed
     public void Stop() { running = false; }
     volatile bool paused = false;
     public void SetPaused(bool p) { paused = p; }
-    public void Snapshot(out byte[] d, out string t, out string s, out int v)
+    public void Snapshot(out byte[] d, out string t, out string s, out int v, out bool act)
     {
-        lock (sync) { d = data; t = title; s = status; v = Version; }
+        lock (sync) { d = data; t = title; s = status; v = Version; act = active; }
     }
 
     static bool Same(byte[] a, byte[] b)
@@ -1342,12 +1343,12 @@ public class SbxFeed
         return true;
     }
 
-    void Update(string ti, string st, byte[] d)
+    void Update(string ti, string st, byte[] d, bool act)
     {
         lock (sync)
         {
-            if (ti == title && st == status && Same(d, data)) return;
-            title = ti; status = st; data = d; Version++;
+            if (ti == title && st == status && act == active && Same(d, data)) return;
+            title = ti; status = st; data = d; active = act; Version++;
         }
     }
 
@@ -1395,8 +1396,8 @@ public class SbxFeed
                 if (File.Exists(stopPath)) { Thread.Sleep(150); continue; }
                 if (paused) { Thread.Sleep(300); continue; }
                 string line = Send("{\"action\":\"liveframe\"}", port);
-                if (line == null) { Update("", "隔离桌面桥未就绪，等待中…", null); Thread.Sleep(450); continue; }
-                if (line.Contains("\"empty\":true")) { Update("", "隔离桌面已打开，尚无窗口", null); Thread.Sleep(350); continue; }
+                if (line == null) { Update("", "隔离桌面桥未就绪，等待中…", null, false); Thread.Sleep(450); continue; }
+                if (line.Contains("\"empty\":true")) { Update("", "隔离桌面已打开，尚无窗口", null, line.Contains("\"active\":true")); Thread.Sleep(350); continue; }
                 if (line.Contains("\"ok\":true"))
                 {
                     byte[] bytes = null;
@@ -1404,7 +1405,7 @@ public class SbxFeed
                     {
                         try { bytes = File.ReadAllBytes(livePath); } catch { Thread.Sleep(80); }
                     }
-                    if (bytes != null) { Update(GetTitle(line), "", bytes); Thread.Sleep(360); continue; }
+                    if (bytes != null) { Update(GetTitle(line), "", bytes, line.Contains("\"active\":true")); Thread.Sleep(360); continue; }
                 }
                 Thread.Sleep(250);
             }
@@ -1425,6 +1426,7 @@ public class WinDoSbxPreview : Form
     MemoryStream frameStream = null;
     string currentTitle = "Win Do 隔离桌面";
     string currentStatus = "连接隔离桌面中…";
+    bool activeGlow = false; // 服务器 active=true：win-do 正在操作隔离桌面里的窗口 → 预览窗亮钴蓝高光
 
     int bodyW = 430;
     int bodyH = 340;
@@ -1601,6 +1603,16 @@ public class WinDoSbxPreview : Form
         using (GraphicsPath path = Native.RoundedPath(new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1), Native.RADIUS))
         using (Pen pen = new Pen(Color.FromArgb(150, 139, 255), 1.4f))
             g.DrawPath(pen, path);
+        if (activeGlow)
+        {
+            // 接管中：钴蓝高光边框（多层描边模拟发光）
+            using (GraphicsPath gp2 = Native.RoundedPath(new Rectangle(1, 1, Math.Max(1, ClientSize.Width - 3), Math.Max(1, ClientSize.Height - 3)), Native.RADIUS))
+            {
+                using (Pen halo = new Pen(Color.FromArgb(70, 80, 165, 255), 6f)) g.DrawPath(halo, gp2);
+                using (Pen mid = new Pen(Color.FromArgb(150, 110, 190, 255), 3.2f)) g.DrawPath(mid, gp2);
+                using (Pen core = new Pen(Color.FromArgb(245, 190, 228, 255), 1.8f)) g.DrawPath(core, gp2);
+            }
+        }
     }
 
     void OnMenuButton(int kind)
@@ -1714,8 +1726,8 @@ public class WinDoSbxPreview : Form
             return;
         }
 
-        byte[] d; string ti; string st; int v;
-        feed.Snapshot(out d, out ti, out st, out v);
+        byte[] d; string ti; string st; int v; bool act;
+        feed.Snapshot(out d, out ti, out st, out v, out act);
         if (v != lastVersion)
         {
             lastVersion = v;
@@ -1738,6 +1750,7 @@ public class WinDoSbxPreview : Form
             if (oldMs != null) oldMs.Dispose();
             currentTitle = string.IsNullOrEmpty(ti) ? "Win Do 隔离桌面" : ti;
             currentStatus = string.IsNullOrEmpty(st) ? "连接隔离桌面中…" : st;
+            if (act != activeGlow) { activeGlow = act; Invalidate(); }
             if (menu != null) menu.SetTitle(currentTitle);
             Invalidate();
         }
