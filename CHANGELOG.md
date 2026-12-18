@@ -2,6 +2,13 @@
 
 ## 未发布（累积中，发版时统一升 VERSION）
 
+### 前台归还重做（按「还回用户操作前的窗口」标准） + 提速
+- `server.mjs`：`restoreOnlyIfOurs` → `returnFocus` + 4.2 秒延迟守卫 `armForegroundGuard`。判定「是不是我们抢的前台」从「必须是目标窗口树」放宽为「目标窗口树 / 同 pid 的兄弟窗口 / 预览窗」；归还尝试 5 次×70ms；新标签加载、刷新、浏览器自己 Activate 这类晚几百毫秒才发生的抢前台，由守卫每 130ms 盯一眼再还（守卫只认目标窗口树/预览窗）；动作执行中（`guiBusy`）守卫不插手；用户自己切走的（前台不沾边）永远不动。
+- `src/winenum.cs`：`--serve` 管道新增 `idle`（`GetLastInputInfo`）与 `pid <hwnd>` 两条快命令，供归还逻辑 1ms 级查询。
+- `server.mjs`：`launch` 拉起应用后若新窗口抢了前台，也还回原窗口。
+- 新 action `pageText`：Ctrl+A→Ctrl+C→读剪贴板→还原剪贴板并取消选区，直接返回页面正文文字；验证标题/价格/列表这类文字信息不必截图走视觉识别，快且省 token。
+- 起因：一次京东加购过程中前台被抢 6~7 次（新建标签页、点购物车、刷新等时刻）没有还回来；且全程截图+视觉识别太慢。
+
 ### 预览窗位置记忆 / 焦点归还 / 多余标签页
 - `src/preview-host.cs`：吸附模式与自由模式**各自记忆自己的位置**（`preview_state.txt` 扩展为 9 字段 `x y attached freeW freeH ax ay fx fy`，兼容旧 5 字段）。切回吸附不再被 `DockToTarget` 重置回目标窗口角落；自由模式拖动/缩放后的位置也会被记住；OnMove/拖动/缩放/关闭统一走 `RememberPosition()`。
 - `server.mjs`：`show`/`activate` 调用前记录前台窗口，结束后调用 `restoreOnlyIfOurs` 归还前台；`restoreOnlyIfOurs` 改为验证恢复结果并对 `SetForegroundWindow` 失败重试最多 3 次（仍只在当前前台还属于目标窗口时恢复，用户自己切走的不抢回来）。

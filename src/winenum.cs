@@ -37,6 +37,19 @@ class WinEnum
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder sb, ref uint size);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    // 距离上一次真实键鼠输入过去了多少毫秒（用户是不是正在用电脑）
+    static uint IdleMs()
+    {
+        LASTINPUTINFO lii = new LASTINPUTINFO();
+        lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+        if (!GetLastInputInfo(ref lii)) return 0;
+        return unchecked((uint)Environment.TickCount - lii.dwTime);
+    }
+
     static string Esc(string s)
     {
         if (s == null) return "";
@@ -192,6 +205,18 @@ class WinEnum
                 if (line == "fg")
                 {
                     Console.WriteLine(GetForegroundWindow().ToInt64());
+                }
+                else if (line == "idle")
+                {
+                    Console.WriteLine(IdleMs());
+                }
+                else if (line.StartsWith("pid "))
+                {
+                    long v;
+                    uint pid = 0;
+                    if (long.TryParse(line.Substring(4).Trim(), out v))
+                        GetWindowThreadProcessId(new IntPtr(v), out pid);
+                    Console.WriteLine(pid);
                 }
                 else if (line.StartsWith("restore "))
                 {

@@ -21,10 +21,11 @@
 | `focus` | `hwnd elementName` 或 `label+snapId` | UIA SetFocus；重名 `ambiguous_target`，找不到 `unreachable` |
 | `wait` | `condition: element|window|idle`；`elementName? state? titleContains? idleMs? timeoutMs?` | 100ms 轮询，timeoutMs 默认 3000 上限 30000；失败返回 `{ok:false,code:"timeout",...}`（结果不是异常） |
 | `clipboard` | `op: read|write|clear`；`format? text|image`；`text?` `shotId?` | 静默读写剪贴板；文本上限 64KB；图片写需 `shotId`；审计只记长度 |
+| `pageText` | `hwnd maxLength?` | 当前页面正文文本（Ctrl+A→Ctrl+C→读剪贴板→还原剪贴板并取消选区→归还前台）；走文字不走截图，比截图+视觉快、省 token；`maxLength` 默认 16000 |
 | `window` | `op: min|rest|max|move|resize|topmost|get`；`x? y? width? height? topmost?` | Win32 窗口后台控制（不激活）；返回 bounds/visible/minimized/maximized/topmost |
 | `mouse` | `direction: down|up` `mouseButton: left|right|middle` `takeover:true` | 仅 L1：需 `policy=full` + `takeoverAllowed` + `mouseInjectAllowed` + 显式 `takeover:true` |
 | `handoff` | `op: hold|release|status`；`ttlMs? owner?` | 会话租约（1000–3600000ms，默认 600000）；`status` 返回剩余时长 |
-| `show` / `activate` | `hwnd` | 还原窗口 / 显式切前台（确认必要且用户允许时用）；动作结束后自动把前台归还给调用前的窗口 |
+| `show` / `activate` | `hwnd` | 还原窗口 / 显式切前台（确认必要且用户允许时用）；动作结束后自动把前台归还给调用前的前台窗口（见「前台归还」） |
 | `openUrl` | `hwnd url newTab?` | 在指定浏览器窗口内打开 URL（Ctrl+L→输入→回车，只作用该 hwnd）；当前标签是空白"新标签页"时直接复用该标签，否则 Ctrl+T 新开；`newTab:false` 强制在当前标签打开；失败时自动 Ctrl+W 回滚刚开的空标签并归还前台；禁止 `Start-Process msedge <url>` |
 | `preview` | `hwnd? on? off?` | 单窗 AI 预览：`{"hwnd":"…"}` 切目标，`{"on":true}` 重开当前，`{"off":true}` 全关 |
 | `highlight` | `hwnd` 或 `off:true` | 非 wscall 执行器（本地 CDP 脚本）用的焦点高光入口；同步唯一高亮与预览；`--no-highlight` 可关 |
@@ -40,6 +41,15 @@
 3. 兜底最多两步：① 键盘（Tab/方向键/Enter 或直接改 URL/搜关键词）→ ② 短闪前台的系统输入（`typeText`/`scroll`/`pressKey`）并自动还原；选完立刻确认。
 4. 失败先 Esc/返回恢复页面；成功且可复用的多步流程写成配方，失败只提炼根因不写配方。
 5. 选品/表单优先用可验证字段直接缩小范围，不要在不生效的筛选项上反复点击；确认筛选未生效就换关键词/排序/手选。
+
+## 前台归还（foreground return）
+
+标准：**谁抢走的不重要，动作结束必须把前台还给「操作前用户正在用的那个窗口」**（`prevFg`）。
+
+- 每个系统输入类动作（`typeText`/`paste`/`pressKey`/`scroll`/`click`/`drag`/`invoke`/`setValue`、`openUrl`、`show`/`activate`、`launch`）开始前记下当时的前台窗口 `prevFg`。
+- 动作结束后 `returnFocus`：当前前台还是 `prevFg` → 完事；当前前台属于「我们的」——目标窗口树、同 pid 的兄弟窗口、或预览窗 → `SetForegroundWindow(prevFg)` 重试最多 5 次（每次 70ms）并逐次确认；当前前台跟目标完全不沾边 → 认为用户自己切走了，不动。
+- **延迟守卫**：动作返回后 4.2 秒内每 130ms 看一眼；新标签页开始加载、刷新、浏览器自己 Activate 这类「晚几百毫秒才抢前台」的情况也会再还一次（守卫只看目标窗口树/预览窗，不碰同 pid 的其它窗口）。动作正在执行时（`guiBusy`）守卫不插手。
+- 用户自己切到别的窗口（前台不是目标窗口）永远不动，不会把用户的选择抢回来。
 
 ## 事件等待与失败码
 

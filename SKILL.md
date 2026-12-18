@@ -71,14 +71,16 @@ $cli = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\
 5. 策略门（`%LOCALAPPDATA%\win-do\policy.json` 改完即生效）：`policy: readonly|quiet|balanced(默认)|full`；L1 系统输入/`mouse` 需 `full` + 对应 `*Allowed` + 显式 `takeover:true`；`appLaunchAllowed/appLaunchAllow` 限制启动；审计只记长度不记文本。
 
 ## 常用 action 速查（完整参数见 `references/actions.md`）
-- 观察：`windows`、`monitors`、`snapshot`、`screenshot`、`get`、`wait`、`status`
+- 观察：`windows`、`monitors`、`snapshot`、`screenshot`、`get`、`wait`、`status`、`pageText`（页面正文文字）
 - 操作：`click`、`hover`/`mouseMove`、`drag`、`scroll`、`type`/`typeText`、`key`/`pressKey`、`paste`、`invoke`、`setValue`、`focus`、`window`、`show`/`activate`、`openUrl`、`launch`、`clipboard`、`mouse`、`handoff`
 - 桥/预览：`preview`（`hwnd/on/off`）、`highlight`（`hwnd` 或 `off:true`）、`sequence`、`actions`
 - 动态浮层/自定义控件：常态走后台点击不减速；同一招最多一次，失败按 Esc 恢复，兜底 `Tab/方向键/Enter` → 短闪前台输入（`typeText`/`scroll`/`pressKey`）→ 立即确认页面状态；成功可复用流程写成配方。
 
 ## 防踩坑
 - `OBSERVATION_REQUIRED`：坐标动作前先 `snapshot`/`screenshot`。
-- Edge 网页正文不在 UIA 树：正文先用 `pressKey Ctrl+A` → `Ctrl+C` → `clipboard read`；用后取消选区并恢复/清空剪贴板；后台点击后以截图/文本/计数确认结果（淘宝购物车删除走商品右侧“删除”文字链）。
+- Edge 网页正文不在 UIA 树：读文字用 `pageText`（Ctrl+A→Ctrl+C→读剪贴板），或 `pressKey Ctrl+A` → `Ctrl+C` → `clipboard read`；用后取消选区并恢复/清空剪贴板；后台点击后以截图/文本/计数确认结果（淘宝购物车删除走商品右侧“删除”文字链）。
+- **提速**：验证标题/价格/列表/计数等文字信息优先 `pageText`，不要每步都 `screenshot` 再靠视觉识别；必须看图时才截图，`maxWidth` 用 1000 左右（或 `region` 只截要看的区域）。同批动作尽量用 `sequence` 一次发完，少来回。
+- **前台归还**：所有动作结束都会把前台还给「操作前用户正在用的窗口」，并有 4.2 秒延迟守卫兜晚到的抢前台；细节见 `references/actions.md` 的「前台归还」。
 - `USER_ACTIVE`：检测到用户真实键鼠输入约 10s 内不要用 systemInput 硬抢，等用户停手。
 - 键盘/滚动/粘贴可能短闪目标窗口约 0.45s 后恢复原前台；鼠标点击默认纯后台消息。`scroll` 不要传 `useSystemInput:false`（会断开 helper），优先用 UIA ScrollItem 或一次多滚几行。
 - 元素级 `invoke`/`setValue`/`click elementId` 无坐标不画虚拟指针；`click x,y`/`hover`/`drag` 有。

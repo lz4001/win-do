@@ -1001,29 +1001,85 @@ async function rootOf(hwnd) {
     return v && v !== '0' ? v : '';
   } catch { return ''; }
 }
-// Put the user's previous window back ONLY when the foreground is still sitting
-// on the window we were operating (its root/owner). If the user has meanwhile
-// switched to some other window, leave their choice alone. Retries because
-// SetForegroundWindow can be refused by the foreground lock on the first try.
-async function restoreOnlyIfOurs(row, prevFg) {
-  if (!prevFg) return false;
+// ---- 前台归还（foreground return） ---------------------------------------
+// 标准（用户口径）：不管是我们哪个动作把前台夺走的，动作一结束就要把前台
+// 还给「操作前用户正在用的那个窗口」prevFg；唯一例外是用户自己在操作期间
+// 又换了窗口（用 GetLastInputInfo 的 idle 判断：有真实键鼠输入就不抢）。
+// 「当前前台是不是我们弄出来的」不要求必须是目标窗口本身 —— 同一窗口树、
+// 同一进程（Edge 的多窗口同 pid）、或我们的预览窗都算；完全不沾边才视为
+// 用户自己切走了，尊重用户的选择。
+let fgGuard = null;        // { row, prevFg, until }
+let fgGuardTimer = null;
+let guiBusy = 0;           // 正在执行我们的动作：此时守卫不许插手
+async function idleMsNow() {
+  try { const n = Number(String(await winenumReq('idle')).trim()); return Number.isFinite(n) ? n : 99999; } catch { return 99999; }
+}
+async function pidOfHwnd(hwnd) {
+  try { const v = String(await winenumReq('pid ' + String(hwnd))).trim(); return v && v !== '0' ? v : ''; } catch { return ''; }
+}
+async function targetIdentity(row) {
+  const root = (await rootOf(row.windowId)) || String(row.windowId || '');
+  const pid = (row.pid && String(row.pid)) || (root ? await pidOfHwnd(root) : '');
+  return { root, pid };
+}
+async function isOurForeground(cur, tgt, strict) {
+  if (!cur) return false;
+  if (tgt.root && cur === tgt.root) return true;
+  try {
+    const curPid = Number(await pidOfHwnd(cur));
+    if (previews.previewPids().has(curPid)) return true;
+  } catch {}
+  const cr = await rootOf(cur);
+  if (tgt.root && cr && cr === tgt.root) return true;
+  // 同 pid 的兄弟窗口只在「动作刚结束」的瞬间算我们的；延迟守卫用 strict，
+  // 免得用户自己切到同一个 Edge 的另一个窗口时被抢回去。
+  if (!strict && tgt.pid && cr && (await pidOfHwnd(cr)) === tgt.pid) return true;
+  return false;
+}
+async function returnFocus(row, prevFg, opts = {}) {
+  if (!prevFg) return { restored: false, reason: 'no-prev' };
   try {
     let cur = await getForegroundHwnd();
-    if (!cur || cur === prevFg) return true;
-    const tgtRoot = await rootOf(row.windowId);
-    let curRoot = await rootOf(cur);
-    // Not on our target (nor anything it owns): the user moved on, respect that.
-    if (!(tgtRoot && curRoot && tgtRoot === curRoot)) return false;
-    for (let i = 0; i < 3; i++) {
-      const ok = await restoreForeground(prevFg);
-      await new Promise((r) => setTimeout(r, 60));
+    if (!cur) return { restored: false, reason: 'no-fg' };
+    if (cur === prevFg) return { restored: false, already: true };
+    const tgt = opts.tgt || await targetIdentity(row);
+    if (!(await isOurForeground(cur, tgt, opts.strict))) return { restored: false, reason: 'user-switched' };
+    for (let i = 0; i < 5; i++) {
+      await restoreForeground(prevFg);
+      await new Promise((r) => setTimeout(r, 70));
       cur = await getForegroundHwnd();
-      if (cur === prevFg) return true;
-      curRoot = await rootOf(cur);
-      if (!(curRoot && tgtRoot && curRoot === tgtRoot)) return false;
+      if (cur === prevFg) return { restored: true, tries: i + 1 };
+      if (!(await isOurForeground(cur, tgt, opts.strict))) return { restored: false, reason: 'user-switched' };
     }
-    return false;
-  } catch { return false; }
+    return { restored: false, reason: 'locked' };
+  } catch { return { restored: false, reason: 'error' }; }
+}
+// 有些「抢前台」晚于动作返回：新标签页开始加载、页面刷新、目标窗口自己
+// Activate，常常晚几百毫秒。动作结束后挂 4.2 秒守卫，每 130ms 看一眼：
+// 只要前台被我们的窗口占着（strict：必须是目标窗口树本身或预览窗），就
+// 再还回 prevFg。用户若自己切去别的窗口，cur 不是"我们的"，不会被动。
+function stopFgGuard() {
+  if (fgGuardTimer) { clearTimeout(fgGuardTimer); fgGuardTimer = null; }
+  fgGuard = null;
+}
+function armForegroundGuard(row, prevFg) {
+  if (!prevFg) return;
+  fgGuard = { row, prevFg, until: Date.now() + 4200 };
+  if (fgGuardTimer) return;
+  const tick = async () => {
+    fgGuardTimer = null;
+    const g = fgGuard;
+    if (!g) return;
+    if (Date.now() > g.until) { fgGuard = null; return; }
+    try {
+      if (guiBusy <= 0) {
+        const cur = await getForegroundHwnd();
+        if (cur && cur !== g.prevFg) await returnFocus(g.row, g.prevFg, { strict: true });
+      }
+    } catch {}
+    if (fgGuard === g) fgGuardTimer = setTimeout(tick, 130);
+  };
+  fgGuardTimer = setTimeout(tick, 130);
 }
 function isSystemTouch(method, args) {
   if (args && args.useSystemInput === true) return true;
@@ -1106,6 +1162,7 @@ async function windowCall(row, method, params, args = {}, pointerMethod = false)
   let prevFg = '';
   if (sysTouch) prevFg = await getForegroundHwnd();
   let result;
+  guiBusy++;
   try {
     result = await helper.call(method, params, {
       prepare: !!pointerMethod,
@@ -1116,12 +1173,14 @@ async function windowCall(row, method, params, args = {}, pointerMethod = false)
       } : undefined,
     });
   } catch (e) {
-    if (sysTouch && prevFg) await restoreOnlyIfOurs(row, prevFg);
+    guiBusy--;
+    if (sysTouch && prevFg) { await returnFocus(row, prevFg); armForegroundGuard(row, prevFg); }
     // DSH lights the border once an operation settles, even on failure.
     animator.focus(row.windowId).catch(() => {});
     throw e;
   }
-  if (sysTouch && prevFg) await restoreOnlyIfOurs(row, prevFg);
+  guiBusy--;
+  if (sysTouch && prevFg) { await returnFocus(row, prevFg); armForegroundGuard(row, prevFg); }
   animator.focus(row.windowId).catch(() => {});
   return result;
 }
@@ -1474,7 +1533,8 @@ async function handleActionInner(args) {
       const res = await helper.call('activate', { appHandle: row.appHandle });
       const w = (res && res.windowId) || row.windowId;
       animator.focus(w).catch(() => {});
-      await restoreOnlyIfOurs(row, prevFg); // hand the foreground back to the user
+      await returnFocus(row, prevFg); // hand the foreground back to the user
+      armForegroundGuard(row, prevFg);
       return { ok: true, result: res };
     }
     case 'show': {
@@ -1484,7 +1544,8 @@ async function handleActionInner(args) {
       const res = await helper.call('show', p);
       const w = (res && res.windowId) || row.windowId;
       animator.focus(w).catch(() => {});
-      await restoreOnlyIfOurs(row, prevFg); // show must not steal focus
+      await returnFocus(row, prevFg); // show must not steal focus
+      armForegroundGuard(row, prevFg);
       return { ok: true, result: res };
     }
     case 'launch': {
@@ -1504,8 +1565,19 @@ async function handleActionInner(args) {
         const targets = [String(args.target || ''), String(args.app || ''), String(args.selector || ''), String(args.exe || '')].filter(Boolean).map(s => s.toLowerCase());
         if (!targets.some(t => allow.includes(t))) throw fail('app_launch_denied', 'target is not in appLaunchAllow');
       }
+      const prevFgLaunch = await getForegroundHwnd();
       const got = await helper.call('getApp', { selector });
       const res = await helper.call('launchApp', { appHandle: got.appHandle });
+      // 拉起应用后如果新窗口把前台抢了，还回用户原来的窗口
+      if (prevFgLaunch) {
+        try {
+          const cur = await getForegroundHwnd();
+          if (cur && cur !== prevFgLaunch) {
+            await restoreForeground(prevFgLaunch);
+            await new Promise((r) => setTimeout(r, 70));
+          }
+        } catch {}
+      }
       return { ok: true, result: res };
     }
     case 'openUrl': {
@@ -1530,9 +1602,10 @@ async function handleActionInner(args) {
       const blankTab = /新标签页|新建标签页|New Tab|about:blank/i.test(String(row.title || ''));
       const newTab = args.newTab === undefined ? !blankTab : args.newTab !== false;
       const outerFg = await getForegroundHwnd();
-      if (newTab) { await keyCall('T', ['CTRL']); await sleep(650); }
-      let typed = false, lastErr = null;
+      guiBusy++;
+      let typed = false, lastErr = null, opened = false;
       try {
+        if (newTab) { await keyCall('T', ['CTRL']); opened = true; await sleep(650); }
         await keyCall('L', ['CTRL']); await sleep(220);
         const tp = { appHandle: row.appHandle, windowId: row.windowId, text: url };
         for (let i = 0; i < 5 && !typed; i++) {
@@ -1547,10 +1620,12 @@ async function handleActionInner(args) {
         await sleep(180);
         await keyCall('ENTER');
       } catch (e) {
-        if (newTab) { try { await keyCall('W', ['CTRL']); } catch {} }
+        if (opened) { try { await keyCall('W', ['CTRL']); } catch {} }
         throw e;
       } finally {
-        await restoreOnlyIfOurs(row, outerFg);
+        guiBusy--;
+        await returnFocus(row, outerFg);
+        armForegroundGuard(row, outerFg);
       }
       return { ok: true, windowId: row.windowId, url, newTab, reusedTab: !newTab };
     }
@@ -1669,6 +1744,38 @@ async function handleActionInner(args) {
         return { ok: true, op: 'clear' };
       }
       throw fail('invalid_argument', 'clipboard op must be read|write|clear');
+    }
+    case 'pageText': {
+      // 页面正文文本：Ctrl+A → Ctrl+C → 读剪贴板，走文字不走截图。
+      // 比「截图 + 视觉识别」快得多（无需出图/看大图），适合看标题、价格、
+      // 列表、结果计数这类文字信息；用完还原剪贴板、取消选区、归还前台。
+      const row = await rowCache();
+      const maxLen = Math.max(500, Math.min(60000, Number(args.maxLength) > 0 ? Math.trunc(Number(args.maxLength)) : 16000));
+      const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+      const press = async (ka) => windowCall(row, 'pressKey', buildWindowActionParams(row, ka), ka, false);
+      let savedClip = null;
+      try { const c0 = await nativeCall(['clip', 'get', 'text']); if (c0 && c0.ok) savedClip = String(c0.text || ''); } catch {}
+      const prevFg = await getForegroundHwnd();
+      let text = '';
+      try {
+        await press({ key: 'A', modifiers: ['CTRL'] });
+        await sleepMs(120);
+        await press({ key: 'C', modifiers: ['CTRL'] });
+        await sleepMs(250);
+        const c = await nativeCall(['clip', 'get', 'text']);
+        text = String((c && c.ok && c.text) || '');
+        if (!text) { await sleepMs(300); const c2 = await nativeCall(['clip', 'get', 'text']); text = String((c2 && c2.ok && c2.text) || ''); }
+        try { await press({ key: 'HOME' }); } catch {} // 取消整页选区，避免下次输入替换整页
+      } finally {
+        try { if (savedClip !== null) await nativeCall(['clip', 'set', savedClip]); else await nativeCall(['clip', 'clear']); } catch {}
+        await returnFocus(row, prevFg);
+        armForegroundGuard(row, prevFg);
+      }
+      return {
+        ok: true, windowId: row.windowId, title: row.title || '',
+        length: text.length, truncated: text.length > maxLen,
+        text: text.length > maxLen ? text.slice(0, maxLen) : text,
+      };
     }
     case 'window': {
       const row = await rowCache();
@@ -1849,6 +1956,7 @@ async function shutdown(reason) {
   if (shuttingDown) return;
   shuttingDown = true;
   log('[shutdown]', reason || '');
+  try { stopFgGuard(); } catch {}
   try { if (winenumPipe) winenumPipe.kill(); } catch {}
   try { previews.stopAll(); } catch {}
   try { await cursor.close(); } catch {}
