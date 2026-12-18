@@ -72,10 +72,11 @@ class VirtualCursorApp
     // Codex 桌面操控光标不是位图，而是 Direct2D 矢量路径：归一化坐标 13 点多边形，
     // 画在 18 逻辑像素的盒子里（画布 126 逻辑像素，盒原点偏移 58.5），按 dpi/96 缩放。
     // 填充：RGB(0.03,0.03,0.03) 不透明；描边：白色 alpha 0.8，线宽 2 逻辑像素（随盒子等比）。
-    // 光晕（fog）：对光标形状做高斯模糊得到的柔光（此处沿用 accent #339cff 双层：σ3/0.90、σ7.5/0.48）。
-    const float ART_BOX = 18f;          // Codex 原始矢量盒边长（逻辑像素）
+    // 光晕（fog）：#339cff（二进制里唯一硬编码主题色）、alpha 0.5、高斯模糊半径 16 逻辑px（Direct2D GaussianBlur），
+    // 画在箭头下层（fog 比特由光标剪影模糊而来）。
+    const float ART_BOX = 18f;          // Codex 原始矢量盒边长（逻辑像素），1:1 不做放大
     const float ART_STROKE = 2f;        // Codex 描边线宽（逻辑像素，= 2/18 盒）
-    const float ART_DPR = 26f;          // win-do 显示尺寸：比 Codex 原始 18px 稍大一点（用户要求）
+    const float ART_DPR = 18f;          // 按 Codex 原始尺寸 1:1 显示
     const int SS = 4;                   // 超采样倍数，矢量先 4× 光栅化再缩回 1×
     static readonly float[] ART_PTS = new float[] {
         0.00599f, 0.15864f,  -0.02364f, 0.06456f,  0.06169f, -0.02474f,  0.15158f, 0.00627f,
@@ -83,12 +84,11 @@ class VirtualCursorApp
         0.59343f, 0.62108f,   0.45955f, 0.92925f,  0.41611f, 1.02925f,   0.27801f, 1.02146f,
         0.24510f, 0.91717f };
     const float ART_MIN_U = -0.10f, ART_MIN_V = -0.10f, ART_SPAN = 1.24f; // 含描边外扩的光栅化范围
-    const float ART_HOT_U = -0.02364f, ART_HOT_V = 0.06456f; // 热点＝箭尖（最左的顶点）
-    const float GLOW1_SIGMA = 3.0f;   // Codex: drop-shadow(0 0 6px accent 90%)
-    const float GLOW2_SIGMA = 7.5f;   // Codex: drop-shadow(0 0 15px accent 48%)
-    const float GLOW1_OPACITY = 0.90f, GLOW2_OPACITY = 0.48f;
-    Bitmap sprCursor, sprGlow1, sprGlow2;
-    int glow1Pad, glow2Pad;
+    const float ART_HOT_U = 0f, ART_HOT_V = 0f; // 热点＝设计盒原点（Codex 画布里盒原点 58.5,58.5 对准光标位置）
+    const float FOG_SIGMA = 16.0f;    // Codex: set cursor fog blur radius = 16 逻辑px
+    const float FOG_OPACITY = 0.50f;  // Codex: fog brush color alpha = 0.5
+    Bitmap sprCursor, sprGlow1;
+    int glow1Pad;
     float sprHotX, sprHotY;
     IntPtr hwnd = IntPtr.Zero;
 
@@ -484,8 +484,7 @@ class VirtualCursorApp
         hi.Dispose();
         sprHotX = hxHi / SS;
         sprHotY = hyHi / SS;
-        sprGlow1 = BuildGlow(sprCursor, GLOW1_SIGMA, GLOW1_OPACITY, out glow1Pad);
-        sprGlow2 = BuildGlow(sprCursor, GLOW2_SIGMA, GLOW2_OPACITY, out glow2Pad);
+        sprGlow1 = BuildGlow(sprCursor, FOG_SIGMA, FOG_OPACITY, out glow1Pad);
     }
 
     // 模拟 CSS drop-shadow(0 0 Rpx color)：对剪影 alpha 做高斯模糊再上 accent 色
@@ -531,70 +530,10 @@ class VirtualCursorApp
 
         rg.Clear(Color.FromArgb(0, 0, 0, 0));
 
-        // --- 残光拖尾：沿运动轨迹画一条由粗到细、由亮到灭的蓝色光带（accent #339cff，外雾光 + 中层 + 亮芯三层）---
-        if (trail.Count > 1)
-        {
-            using (Pen pWide = new Pen(Color.FromArgb(255, 51, 156, 255)))
-            using (Pen pMid = new Pen(Color.FromArgb(255, 80, 172, 255)))
-            using (Pen pCore = new Pen(Color.FromArgb(255, 214, 240, 255)))
-            {
-                pWide.StartCap = LineCap.Round; pWide.EndCap = LineCap.Round; pWide.LineJoin = LineJoin.Round;
-                pMid.StartCap = LineCap.Round; pMid.EndCap = LineCap.Round; pMid.LineJoin = LineJoin.Round;
-                pCore.StartCap = LineCap.Round; pCore.EndCap = LineCap.Round; pCore.LineJoin = LineJoin.Round;
-                for (int i = 0; i + 1 < trail.Count; i++)
-                {
-                    TrailDot d = trail[i], e = trail[i + 1];
-                    float ageE = (float)((now - e.at) / TRAIL_LIFE);
-                    if (ageE < 0f) ageE = 0f;
-                    if (ageE >= 1f) continue;
-                    float dx = (float)(e.x - d.x), dy = (float)(e.y - d.y);
-                    if (dx * dx + dy * dy < 0.25f) continue;
-                    float fade = (float)Math.Pow(1f - ageE, 1.9);
-                    float x0 = TX(d.x, baseX), y0 = TY(d.y, baseY), x1 = TX(e.x, baseX), y1 = TY(e.y, baseY);
-                    pWide.Width = 2.5f + 20f * fade;
-                    pWide.Color = Color.FromArgb(ClampA((int)(40 * fade * fade * a)), 51, 156, 255);
-                    rg.DrawLine(pWide, x0, y0, x1, y1);
-                    pMid.Width = 1.5f + 8.5f * fade;
-                    pMid.Color = Color.FromArgb(ClampA((int)(88 * fade * fade * a)), 90, 180, 255);
-                    rg.DrawLine(pMid, x0, y0, x1, y1);
-                    pCore.Width = 0.6f + 3.0f * fade;
-                    pCore.Color = Color.FromArgb(ClampA((int)(190 * fade * fade * a)), 214, 240, 255);
-                    rg.DrawLine(pCore, x0, y0, x1, y1);
-                }
-                // 头部亮点（最新采样点）
-                TrailDot headDot = trail[trail.Count - 1];
-                float hx2 = TX(headDot.x, baseX), hy2 = TY(headDot.y, baseY);
-                float headFade = 1f - (float)Math.Min(1.0, (now - headDot.at) / TRAIL_LIFE);
-                float hr = 3.4f + 2.2f * headFade;
-                using (SolidBrush hb = new SolidBrush(Color.FromArgb(ClampA((int)(120 * headFade * a)), 51, 156, 255)))
-                    rg.FillEllipse(hb, hx2 - hr * 2f, hy2 - hr * 2f, hr * 4f, hr * 4f);
-                using (SolidBrush cb = new SolidBrush(Color.FromArgb(ClampA((int)(205 * headFade * a)), 226, 244, 255)))
-                    rg.FillEllipse(cb, hx2 - hr, hy2 - hr, hr * 2, hr * 2);
-            }
-        }
-
         EnsureSprites();
 
-        // click / drag ripple rings（保留点击波纹反馈）
-        for (int ri = 0; ri < ripples.Count; ri++)
-        {
-            Ripple r = ripples[ri];
-            double ageMs = now - r.start - r.delay;
-            if (ageMs < 0 || ageMs > 430) continue;
-            double u = ageMs / 430.0;
-            double ease = 1.0 - (1.0 - u) * (1.0 - u);
-            float rad = (float)(4.5 + (r.maxR - 4.5) * ease);
-            int ra = ClampA((int)(170 * (1.0 - u) * (1.0 - u) * a));
-            float rw = (float)(1.9 * (1.0 - 0.35 * u));
-            float rx = TX(r.x, baseX), ry = TY(r.y, baseY);
-            using (Pen pen = new Pen(Color.FromArgb(ra, 108, 188, 255), rw))
-            {
-                pen.LineJoin = LineJoin.Round;
-                rg.DrawEllipse(pen, rx - rad, ry - rad, rad * 2, rad * 2);
-            }
-        }
-
-        // 指针本体：固定朝向不旋转不缩放（用户要求朝一个方向），热点在箭头尖端；光晕两层在下，箭头素材在上
+        // 指针本体：固定朝向不旋转不缩放（用户要求朝一个方向），热点在设计盒原点；
+        // 只画 Codex 的两层：fog（#339cff alpha0.5 高斯模糊）在下，矢量箭头（深黑填充+白80%描边）在上。
         GraphicsState saved = rg.Save();
         rg.TranslateTransform(hx, hy);
         using (ImageAttributes ia = new ImageAttributes())
@@ -604,7 +543,6 @@ class VirtualCursorApp
                 new float[]{0,0,0, a, 0}, new float[]{0,0,0,0,1} };
             ia.SetColorMatrix(new ColorMatrix(cm));
             int anchorL = -(int)Math.Round(sprHotX), anchorT = -(int)Math.Round(sprHotY);
-            if (sprGlow2 != null) rg.DrawImage(sprGlow2, new Rectangle(anchorL - glow2Pad, anchorT - glow2Pad, sprGlow2.Width, sprGlow2.Height), 0, 0, sprGlow2.Width, sprGlow2.Height, GraphicsUnit.Pixel, ia);
             if (sprGlow1 != null) rg.DrawImage(sprGlow1, new Rectangle(anchorL - glow1Pad, anchorT - glow1Pad, sprGlow1.Width, sprGlow1.Height), 0, 0, sprGlow1.Width, sprGlow1.Height, GraphicsUnit.Pixel, ia);
             if (sprCursor != null) rg.DrawImage(sprCursor, new Rectangle(anchorL, anchorT, sprCursor.Width, sprCursor.Height), 0, 0, sprCursor.Width, sprCursor.Height, GraphicsUnit.Pixel, ia);
         }
@@ -659,7 +597,6 @@ class VirtualCursorApp
         try { if (rg != null) rg.Dispose(); } catch { }
         if (sprCursor != null) sprCursor.Dispose();
         if (sprGlow1 != null) sprGlow1.Dispose();
-        if (sprGlow2 != null) sprGlow2.Dispose();
         try { bmp.Dispose(); } catch { }
     }
 

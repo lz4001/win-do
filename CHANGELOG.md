@@ -2,10 +2,9 @@
 
 ## 未发布（累积中，发版时统一升 VERSION）
 
-### 虚拟指针：按 Codex 原生矢量/绘制参数复刻
-- 逆向 `codex-computer-use.exe`（Rust 桌面操控组件）拿到真正的光标绘制逻辑：Direct2D 矢量多边形（13 个归一化顶点：0.00599,0.15864 / -0.02364,0.06456 / 0.06169,-0.02474 / …/ 0.2451,0.91717），画在 18 逻辑px 盒内（画布 126 逻辑px，盒原点偏移 58.5，按 dpi/96 缩放）；`ID2D1GeometrySink` 逐点连线闭合后 `FillGeometry` + `DrawGeometry`：填充 solid brush RGB(0.03,0.03,0.03) 不透明、描边 solid brush 白色 alpha 0.8、线宽 2×scale；fog 用 28 逻辑px 位图 + 16×scale 高斯模糊，canvas 尺寸 `(126*dpi+48)/96`。
-- `virtual-cursor.cs` 去掉内嵌 PNG：按上述 13 点矢量坐标 4× 超采样光栅化（深黑填充 + 白色 80% 描边，线宽 2/18 盒），显示尺寸 26px（比 Codex 原始 18px 稍大），热点对齐矢量最左顶点；保留蓝色残光拖尾、accent 双层高斯光晕（σ3/0.90、σ7.5/0.48）与点击波纹。
-
+### 虚拟指针：按 Codex 原生矢量/绘制参数复刻（1:1）
+- 逆向 `codex-computer-use.exe` 拿到真正的光标绘制逻辑：Direct2D 矢量 13 点闭合多边形（归一化坐标），18 逻辑px 盒、画布 126 逻辑px、盒原点偏移 58.5、按 dpi/96 缩放；FillGeometry 填充 RGB(0.03,0.03,0.03) 不透明，DrawGeometry 描边白色 alpha 0.8、线宽 2×scale；fog 画笔颜色是二进制里唯一硬编码主题色 #339cff、alpha 0.5，高斯模糊半径 16 逻辑px（create cursor fog bitmap/blur effect/blur radius/get fog blur output/draw cursor fog）。
+- `virtual-cursor.cs` 去掉内嵌 PNG 与自加的 CSS 双层光晕/三层拖尾/点击波纹：13 点矢量 4× 超采样光栅化（深黑填充 + 白80%描边），18px 原始尺寸 1:1 显示，热点对准设计盒原点；fog＝剪影高斯模糊 #339cff α0.5 σ16。
 ### 虚拟指针：放大 + 固定朝向 + Codex 同款残光
 - 箭头素材放大 1.4 倍（23×24 → 32×33）；去掉移动旋转/压扁、停下轻晃，固定朝一个方向（用户要求不要转来转去）。
 - 加回蓝色残光拖尾：沿运动轨迹画三层光带（宽雾光 #339cff / 中层 / 亮芯），由粗到细、透明度按 age^1.9 衰减，头部亮点，停下约 0.5 秒消散；保留双层 accent 光晕与点击波纹。

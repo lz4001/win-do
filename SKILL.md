@@ -14,7 +14,7 @@ description: 仅当用户明确要求“操作我的电脑帮我做…”“你�
 ## 组件（轻量说明）
 - `dsh/cua-windows/`：DSH 原生窗口执行器（UIA/截图/后台消息输入，独立拷贝，不读写 DSH 安装目录）。
 - `dsh/animator/`：DSH D3D12 钴蓝高光边框（按需启动，60s 淡出）。
-- `bin/virtual-cursor.exe`：自研虚拟指针（点击穿透、不抢焦点、不移动真实鼠标；窗口接管即出现在窗口中心，只在点击/拖拽时移动到点击点，不自动消失；外观按 Codex 桌面操控组件逆向复刻：Direct2D 同款 13 点矢量箭头（深黑填充 + 白色 80% 描边、线宽 2/18 盒）+ accent 色双层光晕 + 蓝色残光拖尾，比 Codex 原始 18px 稍大，固定朝向）。
+- `bin/virtual-cursor.exe`：自研虚拟指针（点击穿透、不抢焦点、不移动真实鼠标；窗口接管即出现在窗口中心，只在点击/拖拽时移动到点击点，不自动消失；外观按 Codex 桌面操控组件逆向复刻：Direct2D 同款 13 点矢量箭头（深黑填充 + 白色 80% 描边、线宽 2/18 盒）+ fog 光晕（#339cff alpha0.5 高斯模糊）1:1 原始 18px 尺寸，固定朝向）。
 - `bin/preview-host.exe`（源码 `src/preview-host.cs`）：统一预览宿主，一个 exe 两种模式：`--mode foreground`（单窗口 DWM 缩略预览，长边 360px，吸附/自由缩放/悬浮菜单）和 `--mode sandbox`（隔离桌面实时画面）。不再使用 PowerShell + Add-Type 现场编译。
 - `server.mjs`（技能根目录）：常驻桥（127.0.0.1:47823，空闲 600s 自退），转给原生执行器并接动画器、虚拟光标与预览宿主；支持 `sequence` 串行批量、策略门 `policy.json`、审计 `%LOCALAPPDATA%\win-do\audit.jsonl`。
 - `bin/winnative.exe`、`bin/winenum.exe`、`bin/sandboxd.exe`（源码在 `src/`）：原生窗口/截图/剪贴板/PrintWindow 辅助与隔离桌面助手。
