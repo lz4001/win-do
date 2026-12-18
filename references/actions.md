@@ -24,8 +24,8 @@
 | `window` | `op: min|rest|max|move|resize|topmost|get`；`x? y? width? height? topmost?` | Win32 窗口后台控制（不激活）；返回 bounds/visible/minimized/maximized/topmost |
 | `mouse` | `direction: down|up` `mouseButton: left|right|middle` `takeover:true` | 仅 L1：需 `policy=full` + `takeoverAllowed` + `mouseInjectAllowed` + 显式 `takeover:true` |
 | `handoff` | `op: hold|release|status`；`ttlMs? owner?` | 会话租约（1000–3600000ms，默认 600000）；`status` 返回剩余时长 |
-| `show` / `activate` | `hwnd` | 还原窗口 / 显式切前台（确认必要且用户允许时用） |
-| `openUrl` | `hwnd url newTab?` | 在指定浏览器窗口内新开标签打开 URL（Ctrl+T→Ctrl+L→输入→回车，只作用该 hwnd）；禁止 `Start-Process msedge <url>` |
+| `show` / `activate` | `hwnd` | 还原窗口 / 显式切前台（确认必要且用户允许时用）；动作结束后自动把前台归还给调用前的窗口 |
+| `openUrl` | `hwnd url newTab?` | 在指定浏览器窗口内打开 URL（Ctrl+L→输入→回车，只作用该 hwnd）；当前标签是空白"新标签页"时直接复用该标签，否则 Ctrl+T 新开；`newTab:false` 强制在当前标签打开；失败时自动 Ctrl+W 回滚刚开的空标签并归还前台；禁止 `Start-Process msedge <url>` |
 | `preview` | `hwnd? on? off?` | 单窗 AI 预览：`{"hwnd":"…"}` 切目标，`{"on":true}` 重开当前，`{"off":true}` 全关 |
 | `highlight` | `hwnd` 或 `off:true` | 非 wscall 执行器（本地 CDP 脚本）用的焦点高光入口；同步唯一高亮与预览；`--no-highlight` 可关 |
 | `status` | — | 桥、helper、动画器、预览窗、focus/queue/lease/policy/gates 状态 |

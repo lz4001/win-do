@@ -2,6 +2,12 @@
 
 ## 未发布（累积中，发版时统一升 VERSION）
 
+### 预览窗位置记忆 / 焦点归还 / 多余标签页
+- `src/preview-host.cs`：吸附模式与自由模式**各自记忆自己的位置**（`preview_state.txt` 扩展为 9 字段 `x y attached freeW freeH ax ay fx fy`，兼容旧 5 字段）。切回吸附不再被 `DockToTarget` 重置回目标窗口角落；自由模式拖动/缩放后的位置也会被记住；OnMove/拖动/缩放/关闭统一走 `RememberPosition()`。
+- `server.mjs`：`show`/`activate` 调用前记录前台窗口，结束后调用 `restoreOnlyIfOurs` 归还前台；`restoreOnlyIfOurs` 改为验证恢复结果并对 `SetForegroundWindow` 失败重试最多 3 次（仍只在当前前台还属于目标窗口时恢复，用户自己切走的不抢回来）。
+- `server.mjs` `openUrl`：当前标签是空白「新标签页」时直接复用（不再无脑 Ctrl+T）；`typeText` 失败自动 Ctrl+W 回滚刚开的空标签；finally 里再兜底归还一次前台；返回值带 `reusedTab`。
+- 起因：一次京东任务里多留了两个空白“新标签页”，吸附↔自由切换后预览窗位置被重置，且操作中前台被抢走没还。
+
 ### 窗口身份判定（修 PWA 冒充浏览器）
 - `src/winenum.cs`：每个窗口新增 `kind` 字段（`browser` / `pwa` / `webview` / `app`），按进程命令行判定——`--app-id=`、`--app=`、`--kiosk`、`--embedded-browser`、`--source-shortcut=` 出现即判为 `pwa`，`msedgewebview2.exe` 判为 `webview`；命令行读不到（进程正在退出/权限受限）时退回标题判据，并先归一化零宽字符。命令行按 pid 缓存，避免重复 WMI 查询。
 - `server.mjs` 的 `windows`：返回值带上 `kind`；`app` 命中 edge/chrome/browser 时默认剔除 `pwa`/`webview`，被剔除的放 `skipped[]`，全部被剔除时附 `hint` 提示改用 `launch`；新增 `kind` 过滤与 `includeFakeBrowser` 开关。

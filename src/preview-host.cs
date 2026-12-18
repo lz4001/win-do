@@ -513,6 +513,9 @@ public class WinDoAiPreview : Form
     int freeH = 270;
     bool sizeDirty = false;
     Point savedPos = Point.Empty; // remembered window position across sessions
+    Point attachedPos = Point.Empty; // last position while docked (attached mode)
+    Point freePos = Point.Empty;     // last position while floating (free mode)
+    const int NoCoord = -32768;      // sentinel for "not remembered yet" in StateFile
     bool posDirty = false;
     Bitmap appIconImg = null;
     bool savedAttached = true;
@@ -535,10 +538,28 @@ public class WinDoAiPreview : Form
             string dir = Path.GetDirectoryName(StateFile);
             Directory.CreateDirectory(dir);
             if (WindowState == FormWindowState.Normal)
-                File.WriteAllText(StateFile, Left + " " + Top + " " + (attached ? "1" : "0") + " " + freeW + " " + freeH);
+            {
+                string ax = attachedPos == Point.Empty ? NoCoord.ToString() : attachedPos.X.ToString();
+                string ay = attachedPos == Point.Empty ? NoCoord.ToString() : attachedPos.Y.ToString();
+                string fx = freePos == Point.Empty ? NoCoord.ToString() : freePos.X.ToString();
+                string fy = freePos == Point.Empty ? NoCoord.ToString() : freePos.Y.ToString();
+                File.WriteAllText(StateFile, Left + " " + Top + " " + (attached ? "1" : "0") + " " + freeW + " " + freeH +
+                    " " + ax + " " + ay + " " + fx + " " + fy);
+            }
             File.WriteAllText(SizeFile, freeW + " " + freeH);
         }
         catch {}
+    }
+
+    // Remember the current position for whichever mode is active, so switching
+    // between docked and floating restores each mode's own spot instead of
+    // snapping back to the target corner.
+    void RememberPosition()
+    {
+        if (WindowState != FormWindowState.Normal) return;
+        Point p = Location;
+        savedPos = p;
+        if (attached) attachedPos = p; else freePos = p;
     }
 
     Point ClampPoint(Point p, int w, int h)
@@ -569,6 +590,19 @@ public class WinDoAiPreview : Form
                     savedAttached = p[2] != "0";
                     freeW = Math.Max(160, Math.Min(960, fw));
                     freeH = Math.Max(100, Math.Min(960, fh));
+                    if (p.Length >= 9)
+                    {
+                        int ax, ay, fx, fy;
+                        if (int.TryParse(p[5], out ax) && int.TryParse(p[6], out ay) && ax != NoCoord && ay != NoCoord)
+                            attachedPos = new Point(ax, ay);
+                        if (int.TryParse(p[7], out fx) && int.TryParse(p[8], out fy) && fx != NoCoord && fy != NoCoord)
+                            freePos = new Point(fx, fy);
+                    }
+                    // Legacy 5-field state: the single saved spot belongs to the mode that was active.
+                    if (p.Length < 9)
+                    {
+                        if (savedAttached) attachedPos = savedPos; else freePos = savedPos;
+                    }
                 }
             }
             if (File.Exists(SizeFile))
@@ -622,7 +656,9 @@ public class WinDoAiPreview : Form
         {
             ClientSize = new Size(bodyW, bodyH);
         }
-        if (savedPos != Point.Empty) Location = ClampPoint(savedPos, bodyW, bodyH);
+        Point startPos = attached ? attachedPos : freePos;
+        if (startPos == Point.Empty) startPos = savedPos; // legacy single-position state
+        if (startPos != Point.Empty) Location = ClampPoint(startPos, bodyW, bodyH);
         else DockToTarget(true);
 
         uiTimer = new System.Windows.Forms.Timer();
@@ -648,9 +684,11 @@ public class WinDoAiPreview : Form
         base.OnShown(e);
         Native.ShowWindow(Handle, 4);
         Native.ApplyRoundedRegion(this, Native.RADIUS);
-        if (savedPos != Point.Empty)
+        Point shownPos = attached ? attachedPos : freePos;
+        if (shownPos == Point.Empty) shownPos = savedPos;
+        if (shownPos != Point.Empty)
         {
-            Location = ClampPoint(savedPos, Width, Height);
+            Location = ClampPoint(shownPos, Width, Height);
             lastLoc = Location;
         }
         RefreshMenuState();
@@ -740,26 +778,37 @@ public class WinDoAiPreview : Form
         attached = !attached;
         if (attached)
         {
-            // back to default fixed size anchored to target bottom-right
+            // back to fixed docked size; restore the spot remembered for docked mode
+            if (WindowState == FormWindowState.Normal) freePos = Location;
             zoomLongEdge = 360;
             ComputeBodySize();
             moving = false;
-            userPlaced = false;
             ClientSize = new Size(bodyW, bodyH);
-            DockToTarget(true);
+            if (attachedPos != Point.Empty)
+            {
+                Location = ClampPoint(attachedPos, Width, Height);
+                userPlaced = true;
+            }
+            else
+            {
+                userPlaced = false;
+                DockToTarget(true);
+            }
         }
         else
         {
-            // restore remembered free-mode size
+            // restore remembered free-mode size and free-mode spot
+            if (WindowState == FormWindowState.Normal) attachedPos = Location;
             ClientSize = new Size(Math.Max(160, Math.Min(960, freeW)), Math.Max(100, Math.Min(960, freeH)));
             bodyW = ClientSize.Width;
             bodyH = ClientSize.Height;
+            if (freePos != Point.Empty) Location = ClampPoint(freePos, Width, Height);
         }
         lastLoc = Location;
         Native.ApplyRoundedRegion(this, Native.RADIUS);
         ApplyThumb();
         RefreshMenuState();
-        savedPos = Location;
+        RememberPosition();
         SaveState();
     }
 
@@ -783,7 +832,7 @@ public class WinDoAiPreview : Form
             {
                 userPlaced = true;
                 SnapToGuides();
-                savedPos = Location;
+                RememberPosition();
                 SaveState();
             }
             lastLoc = Location;
@@ -926,7 +975,7 @@ public class WinDoAiPreview : Form
         {
             userPlaced = true;
             SnapToGuides();
-            savedPos = Location;
+            RememberPosition();
             SaveState();
             lastLoc = Location;
         }
@@ -993,7 +1042,7 @@ public class WinDoAiPreview : Form
         }
         if ((sizeDirty || posDirty) && tickCount % 6 == 0)
         {
-            savedPos = Location;
+            RememberPosition();
             SaveState();
         }
         lastLoc = Location;
@@ -1141,7 +1190,7 @@ public class WinDoAiPreview : Form
         finally
         {
             sizeDirty = true;
-            try { savedPos = Location; SaveState(); } catch {}
+            try { RememberPosition(); SaveState(); } catch {}
             Native.ApplyRoundedRegion(this, Native.RADIUS);
             if (menu != null && menu.Visible) { menuSlide = 1f; SyncMenuBounds(); }
             RefreshMenuState();
@@ -1191,6 +1240,7 @@ public class WinDoAiPreview : Form
     protected override void OnMove(EventArgs e)
     {
         base.OnMove(e);
+        if (WindowState == FormWindowState.Normal && Visible) posDirty = true;
         if (menu != null && menu.Visible) SyncMenuBounds();
     }
 
@@ -1225,7 +1275,7 @@ public class WinDoAiPreview : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         closing = true;
-        savedPos = Location;
+        RememberPosition();
         SaveState();
         if (uiTimer != null) uiTimer.Stop();
         if (menu != null)

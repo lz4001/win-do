@@ -103,6 +103,9 @@ class WinEnum
 
     // browser = 真正的浏览器窗口；pwa = 应用模式/PWA 窗口；webview = WebView2 宿主
     // 窗口；app = 其它普通应用窗口。
+    // 判据优先级：窗口标题里的产品名 > 进程命令行。Chromium 同一进程可能同时持有 PWA
+    // 窗口和普通标签页窗口（Edge 把 --app-id 进程也用来开新标签页），所以进程级命令行
+    // 只能当兜底，不能当唯一依据。
     static string KindOf(string exe, uint pid, string title)
     {
         string name = "";
@@ -111,6 +114,20 @@ class WinEnum
         bool chromium = name == "msedge.exe" || name == "chrome.exe" || name == "brave.exe" ||
                         name == "vivaldi.exe" || name == "opera.exe" || name == "thorium.exe";
         if (!chromium) return "app";
+        // 标题判据：浏览器窗口标题一定带产品名（"… - 个人 - Microsoft Edge"）。标题里
+        // 可能夹零宽字符，先归一化去掉空白与不可见字符。
+        StringBuilder norm = new StringBuilder();
+        foreach (char ch in (title ?? ""))
+        {
+            if (char.IsWhiteSpace(ch) || ch < 0x20 || ch == '\u200B' || ch == '\u200C' ||
+                ch == '\u200D' || ch == '\uFEFF' || ch == '\u00A0' || ch == '\u2060') continue;
+            norm.Append(ch);
+        }
+        string n2 = norm.ToString();
+        if (n2.IndexOf("MicrosoftEdge", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            n2.IndexOf("GoogleChrome", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            n2.IndexOf("Brave", StringComparison.OrdinalIgnoreCase) >= 0)
+            return "browser";
         string c = CmdlineOf(pid);
         if (c.Length > 0)
         {
@@ -118,21 +135,9 @@ class WinEnum
             if (lc.Contains("--app-id=") || lc.Contains("--app=") || lc.Contains("--kiosk") ||
                 lc.Contains("--embedded-browser") || lc.Contains("--source-shortcut="))
                 return "pwa";
-            return "browser";
         }
-        // 命令行读不到（进程正在退出或权限受限）时退回标题判据：浏览器窗口标题一定以
-        // "Microsoft Edge" / "Google Chrome" 结尾。标题里可能夹零宽字符，先归一化。
-        StringBuilder norm = new StringBuilder();
-        foreach (char ch in (title ?? ""))
-        {
-            if (char.IsWhiteSpace(ch) || ch < 0x20 || ch == '\u200B' || ch == '\uFEFF' || ch == '\u00A0') continue;
-            norm.Append(ch);
-        }
-        string n2 = norm.ToString();
-        if (n2.IndexOf("MicrosoftEdge", StringComparison.OrdinalIgnoreCase) < 0 &&
-            n2.IndexOf("GoogleChrome", StringComparison.OrdinalIgnoreCase) < 0)
-            return "pwa";
-        return "browser";
+        // 没有产品名标题、也没有命令行证据：当作组件窗口，宁可不给调用方用（安全方向）
+        return "pwa";
     }
 
     static bool RectIntersectsVirtual(RECT r)

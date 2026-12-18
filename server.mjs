@@ -990,7 +990,10 @@ async function getForegroundHwnd() {
   } catch { return ''; }
 }
 async function restoreForeground(hwnd) {
-  try { await winenumReq('restore ' + String(hwnd)); } catch {}
+  try {
+    const v = String(await winenumReq('restore ' + String(hwnd))).trim();
+    return v === '1';
+  } catch { return false; }
 }
 async function rootOf(hwnd) {
   try {
@@ -1000,16 +1003,27 @@ async function rootOf(hwnd) {
 }
 // Put the user's previous window back ONLY when the foreground is still sitting
 // on the window we were operating (its root/owner). If the user has meanwhile
-// switched to some other window, leave their choice alone.
+// switched to some other window, leave their choice alone. Retries because
+// SetForegroundWindow can be refused by the foreground lock on the first try.
 async function restoreOnlyIfOurs(row, prevFg) {
-  if (!prevFg) return;
+  if (!prevFg) return false;
   try {
-    const cur = await getForegroundHwnd();
-    if (!cur || cur === prevFg) return;
+    let cur = await getForegroundHwnd();
+    if (!cur || cur === prevFg) return true;
     const tgtRoot = await rootOf(row.windowId);
-    const curRoot = await rootOf(cur);
-    if (tgtRoot && curRoot && tgtRoot === curRoot) await restoreForeground(prevFg);
-  } catch {}
+    let curRoot = await rootOf(cur);
+    // Not on our target (nor anything it owns): the user moved on, respect that.
+    if (!(tgtRoot && curRoot && tgtRoot === curRoot)) return false;
+    for (let i = 0; i < 3; i++) {
+      const ok = await restoreForeground(prevFg);
+      await new Promise((r) => setTimeout(r, 60));
+      cur = await getForegroundHwnd();
+      if (cur === prevFg) return true;
+      curRoot = await rootOf(cur);
+      if (!(curRoot && tgtRoot && curRoot === tgtRoot)) return false;
+    }
+    return false;
+  } catch { return false; }
 }
 function isSystemTouch(method, args) {
   if (args && args.useSystemInput === true) return true;
@@ -1456,17 +1470,21 @@ async function handleActionInner(args) {
     }
     case 'activate': {
       const row = await rowCache();
+      const prevFg = await getForegroundHwnd();
       const res = await helper.call('activate', { appHandle: row.appHandle });
       const w = (res && res.windowId) || row.windowId;
       animator.focus(w).catch(() => {});
+      await restoreOnlyIfOurs(row, prevFg); // hand the foreground back to the user
       return { ok: true, result: res };
     }
     case 'show': {
       const row = await rowCache();
+      const prevFg = await getForegroundHwnd();
       const p = { appHandle: row.appHandle, windowId: row.windowId };
       const res = await helper.call('show', p);
       const w = (res && res.windowId) || row.windowId;
       animator.focus(w).catch(() => {});
+      await restoreOnlyIfOurs(row, prevFg); // show must not steal focus
       return { ok: true, result: res };
     }
     case 'launch': {
@@ -1505,23 +1523,36 @@ async function handleActionInner(args) {
         const p = buildWindowActionParams(row, ka);
         return windowCall(row, 'pressKey', p, ka, false);
       };
-      const newTab = args.newTab !== false;
+      // Reuse the current tab when it is still a blank new-tab page (e.g. the
+      // one just created by launch), otherwise open a new tab. An explicit
+      // newTab:true/false always wins. A failed open rolls the fresh blank tab
+      // back (Ctrl+W) so no orphan "新标签页" is left behind.
+      const blankTab = /新标签页|新建标签页|New Tab|about:blank/i.test(String(row.title || ''));
+      const newTab = args.newTab === undefined ? !blankTab : args.newTab !== false;
+      const outerFg = await getForegroundHwnd();
       if (newTab) { await keyCall('T', ['CTRL']); await sleep(650); }
-      await keyCall('L', ['CTRL']); await sleep(220);
-      const tp = { appHandle: row.appHandle, windowId: row.windowId, text: url };
       let typed = false, lastErr = null;
-      for (let i = 0; i < 5 && !typed; i++) {
-        try { await windowCall(row, 'typeText', tp, args, false); typed = true; }
-        catch (e) {
-          lastErr = e;
-          if (!/USER_ACTIVE/i.test(String((e && e.message) || e))) throw e;
-          await sleep(1500);
+      try {
+        await keyCall('L', ['CTRL']); await sleep(220);
+        const tp = { appHandle: row.appHandle, windowId: row.windowId, text: url };
+        for (let i = 0; i < 5 && !typed; i++) {
+          try { await windowCall(row, 'typeText', tp, args, false); typed = true; }
+          catch (e) {
+            lastErr = e;
+            if (!/USER_ACTIVE/i.test(String((e && e.message) || e))) throw e;
+            await sleep(1500);
+          }
         }
+        if (!typed) throw lastErr || new Error('typeText failed');
+        await sleep(180);
+        await keyCall('ENTER');
+      } catch (e) {
+        if (newTab) { try { await keyCall('W', ['CTRL']); } catch {} }
+        throw e;
+      } finally {
+        await restoreOnlyIfOurs(row, outerFg);
       }
-      if (!typed) throw lastErr || new Error('typeText failed');
-      await sleep(180);
-      await keyCall('ENTER');
-      return { ok: true, windowId: row.windowId, url, newTab };
+      return { ok: true, windowId: row.windowId, url, newTab, reusedTab: !newTab };
     }
     case 'monitors': {
       const res = await nativeCall(['monitors']);
