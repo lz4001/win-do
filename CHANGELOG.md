@@ -2,6 +2,10 @@
 
 ## 未发布（累积中，发版时统一升 VERSION）
 
+### 虚拟指针：Codex fog 残光完全复刻（修正为模糊圆盘）
+- 彻底反汇编 `codex-computer-use.exe` 0x140054000–0x140054d59 的 Direct2D 绘制管线：fog 并非箭头剪影模糊，而是先在 126×126（逻辑px，96dpi；盒原点在 59,59）透明位图上用 `#339cff`、alpha 0.5 的纯色画刷 `FillEllipse` 填充一个圆（圆心=盒原点+(6,7)，半径=28），再喂给 `CLSID_D2D1GaussianBlur`（`SetInput(0, fogBitmap)`，`STANDARD_DEVIATION=16`，默认 SOFT 边界），把 `GetOutput()` 以 LINEAR/SOURCE_OVER `DrawImage` 到光标表面，最后在同一表面 FillGeometry/DrawGeometry 画箭头（fill 0.03/0.03/0.03、stroke 白 α0.8 宽 2px）。
+- `src/virtual-cursor.cs`：删除旧的「剪影 alpha 高斯模糊」`BuildGlow`，改为 `BuildFog` 1:1 实现：126×126 圆盘覆盖率（16×16 子采样）→ 可分离高斯卷积 σ=16（画布外透明）→ α×0.5；按 `anchorL + sprHotX - 59` 对齐箭头盒原点，绘制在箭头下层并随同一 motion 变换（旋转/挤压/按压）一起动。
+
 ### 虚拟指针：Codex 动态运动 1:1 移植（motion.rs）
 - 从 `codex-computer-use.exe` 0x14004f4c1..0x14005264f 逆向出完整动态：短距离(<=196px)直 cubic + 长距离(>196px) 以固定对角 d=(-0.694658,0.71934) 为两端切线的三次贝塞尔（L=clamp(0.419603*d,48,640), M=clamp(0.15*d,48,640)）。
 - 进度改用原版弹簧 ODE：ω=2π/T（短 T=0.24/ζ=0.84/ε=12；长 T=clamp(0.12,2.2,0.9*(0.04+0.28*x0+0.42*t1+0.38*t2+0.20*t3))、ζ=0.9/ε=0.01），60Hz 采样成 Progress/Rotation/Scale 关键帧后按时间线性插值；含 0.5px snap。

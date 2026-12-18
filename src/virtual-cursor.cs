@@ -72,8 +72,6 @@ class VirtualCursorApp
     // Codex 桌面操控光标不是位图，而是 Direct2D 矢量路径：归一化坐标 13 点多边形，
     // 画在 18 逻辑像素的盒子里（画布 126 逻辑像素，盒原点偏移 58.5），按 dpi/96 缩放。
     // 填充：RGB(0.03,0.03,0.03) 不透明；描边：白色 alpha 0.8，线宽 2 逻辑像素（随盒子等比）。
-    // 光晕（fog）：#339cff（二进制里唯一硬编码主题色）、alpha 0.5、高斯模糊半径 16 逻辑px（Direct2D GaussianBlur），
-    // 画在箭头下层（fog 比特由光标剪影模糊而来）。
     const float ART_BOX = 18f;          // Codex 原始矢量盒边长（逻辑像素），1:1 不做放大
     const float ART_STROKE = 2f;        // Codex 描边线宽（逻辑像素，= 2/18 盒）
     const float ART_DPR = 18f;          // 按 Codex 原始尺寸 1:1 显示
@@ -85,10 +83,18 @@ class VirtualCursorApp
         0.24510f, 0.91717f };
     const float ART_MIN_U = -0.10f, ART_MIN_V = -0.10f, ART_SPAN = 1.24f; // 含描边外扩的光栅化范围
     const float ART_HOT_U = 0f, ART_HOT_V = 0f; // 热点＝设计盒原点（Codex 画布里盒原点 58.5,58.5 对准光标位置）
-    const float FOG_SIGMA = 16.0f;    // Codex: set cursor fog blur radius = 16 逻辑px
-    const float FOG_OPACITY = 0.50f;  // Codex: fog brush color alpha = 0.5
-    Bitmap sprCursor, sprGlow1;
-    int glow1Pad;
+    // 光晕（fog，逆向自 codex-computer-use.exe 0x140054000–0x140054d59）：
+    // 先在 126×126（逻辑px，盒原点在 59,59）的透明 D2D 位图上用 #339cff、alpha 0.5 填充一个
+    // 圆心=(盒原点+6,7)、半径=28 的圆（FillEllipse），再用 D2D1 GaussianBlur（σ=16 逻辑px）模糊，
+    // 最后把模糊结果按 SOURCE_OVER 画到光标表面、再在上面画矢量箭头。
+    const float FOG_CENTER_X = 6f, FOG_CENTER_Y = 7f; // 圆心相对 18px 设计盒原点
+    const float FOG_RADIUS = 28f;                     // FillEllipse 半径（逻辑px）
+    const int FOG_CANVAS = 126;                       // 画布边长（96dpi）
+    const int FOG_ORIGIN = 59;                        // roundf(58.5)：盒原点在画布中的像素坐标
+    const float FOG_SIGMA = 16.0f;    // set cursor fog blur radius = 16 逻辑px
+    const float FOG_OPACITY = 0.50f;  // fog brush color alpha = 0.5
+    Bitmap sprCursor, sprFog;
+    float fogOffX, fogOffY;
     float sprHotX, sprHotY;
     IntPtr hwnd = IntPtr.Zero;
 
@@ -637,40 +643,79 @@ class VirtualCursorApp
         hi.Dispose();
         sprHotX = hxHi / SS;
         sprHotY = hyHi / SS;
-        sprGlow1 = BuildGlow(sprCursor, FOG_SIGMA, FOG_OPACITY, out glow1Pad);
+        sprFog = BuildFog(sprHotX, sprHotY, out fogOffX, out fogOffY);
     }
 
-    // 模拟 CSS drop-shadow(0 0 Rpx color)：对剪影 alpha 做高斯模糊再上 accent 色
-    static Bitmap BuildGlow(Bitmap spr, float sigma, float opacity, out int pad)
+    // 1:1 复刻 Codex fog（0x140054000–0x140054d59）：126×126 透明位图上用 #339cff、alpha 0.5
+    // 填充圆（圆心=盒原点+(6,7)、半径 28），再按 D2D1 GaussianBlur（σ=16，画布外透明）高斯模糊。
+    static Bitmap BuildFog(float hotX, float hotY, out float offX, out float offY)
     {
-        pad = (int)Math.Ceiling(sigma * 3.2f);
-        int w = spr.Width + pad * 2, h = spr.Height + pad * 2;
-        float[] al = new float[w * h];
-        for (int y = 0; y < spr.Height; y++)
-            for (int x = 0; x < spr.Width; x++)
-                al[(y + pad) * w + (x + pad)] = spr.GetPixel(x, y).A / 255f;
-        int rad = Math.Max(1, (int)Math.Ceiling(sigma * 3f));
+        int w = FOG_CANVAS, h = FOG_CANVAS;
+        float cx = FOG_ORIGIN + FOG_CENTER_X, cy = FOG_ORIGIN + FOG_CENTER_Y;
+        float r = FOG_RADIUS, r2 = r * r;
+        float[] cov = new float[w * h];
+        const int SUB = 16;
+        int x0 = Math.Max(0, (int)Math.Floor(cx - r - 1f)), x1 = Math.Min(w - 1, (int)Math.Ceiling(cx + r + 1f));
+        int y0 = Math.Max(0, (int)Math.Floor(cy - r - 1f)), y1 = Math.Min(h - 1, (int)Math.Ceiling(cy + r + 1f));
+        for (int y = y0; y <= y1; y++)
+        {
+            for (int x = x0; x <= x1; x++)
+            {
+                float dxc = x + 0.5f - cx, dyc = y + 0.5f - cy;
+                float d2 = dxc * dxc + dyc * dyc;
+                if (d2 > (r + 0.8f) * (r + 0.8f)) continue;
+                if (d2 < (r - 0.8f) * (r - 0.8f)) { cov[y * w + x] = 1f; continue; }
+                int hit = 0;
+                for (int sy = 0; sy < SUB; sy++)
+                {
+                    float py = y + (sy + 0.5f) / SUB - cy;
+                    float py2 = py * py;
+                    for (int sx = 0; sx < SUB; sx++)
+                    {
+                        float px = x + (sx + 0.5f) / SUB - cx;
+                        if (px * px + py2 <= r2) hit++;
+                    }
+                }
+                cov[y * w + x] = hit / (float)(SUB * SUB);
+            }
+        }
+        // 可分离高斯卷积，画布外按透明（D2D1_BORDER_MODE_SOFT 默认）
+        int rad = (int)Math.Ceiling(FOG_SIGMA * 4.0f);
         float[] kern = new float[rad * 2 + 1];
-        float sum = 0;
-        for (int k = -rad; k <= rad; k++) { float v = (float)Math.Exp(-(k * k) / (2f * sigma * sigma)); kern[k + rad] = v; sum += v; }
-        for (int k = 0; k < kern.Length; k++) kern[k] /= sum;
+        double sum = 0;
+        for (int k = -rad; k <= rad; k++)
+        {
+            double v = Math.Exp(-(k * k) / (2.0 * FOG_SIGMA * FOG_SIGMA));
+            kern[k + rad] = (float)v; sum += v;
+        }
+        for (int k = 0; k < kern.Length; k++) kern[k] = (float)(kern[k] / sum);
         float[] tmp = new float[w * h];
         for (int y = 0; y < h; y++)
+        {
+            int row = y * w;
             for (int x = 0; x < w; x++)
             {
-                float acc = 0;
-                for (int k = -rad; k <= rad; k++) { int xx = x + k; if (xx >= 0 && xx < w) acc += al[y * w + xx] * kern[k + rad]; }
-                tmp[y * w + x] = acc;
+                float acc = 0f;
+                int k0 = Math.Max(-rad, -x), k1 = Math.Min(rad, w - 1 - x);
+                for (int k = k0; k <= k1; k++) acc += cov[row + x + k] * kern[k + rad];
+                tmp[row + x] = acc;
             }
+        }
         Bitmap bmpOut = new Bitmap(w, h, PixelFormat.Format32bppArgb);
         for (int y = 0; y < h; y++)
+        {
             for (int x = 0; x < w; x++)
             {
-                float acc = 0;
-                for (int k = -rad; k <= rad; k++) { int yy = y + k; if (yy >= 0 && yy < h) acc += tmp[yy * w + x] * kern[k + rad]; }
-                int alpha = ClampA((int)(Math.Min(1f, acc) * opacity * 255f));
+                float acc = 0f;
+                int k0 = Math.Max(-rad, -y), k1 = Math.Min(rad, h - 1 - y);
+                for (int k = k0; k <= k1; k++) acc += tmp[(y + k) * w + x] * kern[k + rad];
+                int alpha = ClampA((int)(Math.Min(1f, acc * FOG_OPACITY) * 255f + 0.5f));
                 if (alpha > 0) bmpOut.SetPixel(x, y, Color.FromArgb(alpha, 51, 156, 255));
             }
+        }
+        // 与箭头同一热点坐标系：箭头盒原点实际落在本地 (anchorL + hotX)；画布像素 (FOG_ORIGIN,FOG_ORIGIN) 对齐盒原点
+        offX = -(int)Math.Round(hotX) + hotX - FOG_ORIGIN;
+        offY = -(int)Math.Round(hotY) + hotY - FOG_ORIGIN;
         return bmpOut;
     }
     void Render(double now)
@@ -706,7 +751,13 @@ class VirtualCursorApp
                 new float[]{0,0,0, a, 0}, new float[]{0,0,0,0,1} };
             ia.SetColorMatrix(new ColorMatrix(cm));
             int anchorL = -(int)Math.Round(sprHotX), anchorT = -(int)Math.Round(sprHotY);
-            if (sprGlow1 != null) rg.DrawImage(sprGlow1, new Rectangle(anchorL - glow1Pad, anchorT - glow1Pad, sprGlow1.Width, sprGlow1.Height), 0, 0, sprGlow1.Width, sprGlow1.Height, GraphicsUnit.Pixel, ia);
+            if (sprFog != null)
+            {
+                GraphicsState fs = rg.Save();
+                rg.TranslateTransform(fogOffX, fogOffY);
+                rg.DrawImage(sprFog, new Rectangle(0, 0, sprFog.Width, sprFog.Height), 0, 0, sprFog.Width, sprFog.Height, GraphicsUnit.Pixel, ia);
+                rg.Restore(fs);
+            }
             if (sprCursor != null) rg.DrawImage(sprCursor, new Rectangle(anchorL, anchorT, sprCursor.Width, sprCursor.Height), 0, 0, sprCursor.Width, sprCursor.Height, GraphicsUnit.Pixel, ia);
         }
         rg.Restore(saved);
@@ -759,7 +810,7 @@ class VirtualCursorApp
         try { if (hwnd != IntPtr.Zero) DestroyWindow(hwnd); } catch { }
         try { if (rg != null) rg.Dispose(); } catch { }
         if (sprCursor != null) sprCursor.Dispose();
-        if (sprGlow1 != null) sprGlow1.Dispose();
+        if (sprFog != null) sprFog.Dispose();
         try { bmp.Dispose(); } catch { }
     }
 
