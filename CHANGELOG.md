@@ -2,6 +2,13 @@
 
 ## 未发布（累积中，发版时统一升 VERSION）
 
+### 虚拟指针：放大 + 固定朝向 + Codex 同款残光
+- 箭头素材放大 1.4 倍（23×24 → 32×33）；去掉移动旋转/压扁、停下轻晃，固定朝一个方向（用户要求不要转来转去）。
+- 加回蓝色残光拖尾：沿运动轨迹画三层光带（宽雾光 #339cff / 中层 / 亮芯），由粗到细、透明度按 age^1.9 衰减，头部亮点，停下约 0.5 秒消散；保留双层 accent 光晕与点击波纹。
+- 补充调查：Codex 桌面操控光标真正实现在 `cua_node\bin\node_modules\@oai\sky\bin\windows\codex-computer-use.exe`（Rust，src\overlay\cursor\motion.rs）：Direct2D 矢量箭头（fill+stroke）+ cursor fog blur 光晕 + Windows.UI.Composition 运动路径动画；`webview.asar` 里的 browser-agent-cursor 是应用内浏览器光标。二进制无素材可提取，故仍用提取到的箭头 PNG + 高斯光晕近似。
+
+### 虚拟指针改回 Codex 同款光标素材 + 光晕
+
 ### 虚拟指针改回 Codex 同款光标素材 + 光晕
 - 从本机安装的 Codex 包（`WindowsApps\OpenAI.Codex_*\app\resources\webview.asar` 的 `browser-agent-cursor` 组件）里提取了它实际引用的 46×48 箭头 PNG（黑底白描边），按 Codex 的 23×24 尺寸原样内嵌到 `src/virtual-cursor.cs`，热点对齐箭头尖端；同时照搬 Codex 的 CSS `drop-shadow(0 0 6px accent 90%) + drop-shadow(0 0 15px accent 48%)` 双层 accent（#339cff）光晕（高斯模糊烘焙）——Codex 的「残光」就是这圈光晕，并没有长拖尾。
 - 照 Codex 组件移植了运动姿态：移动时朝速度方向旋转、按速度沿运动方向压扁（最多约 0.8），停下回正后 1.41 秒内 ±12.5° 衰减轻晃（think 抖动）；点击/拖拽波纹保留。

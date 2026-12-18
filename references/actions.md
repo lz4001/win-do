@@ -48,7 +48,7 @@
 - **心跳续亮**：接管态期间桥每 8 秒对当前目标重发一次高光/预览心跳，不会因为模型思考间隔把高光淡掉；空闲自动清理在接管态下不生效（只有非接管态才按软空闲兜底）。
 - **指针基点**：窗口刚被接管（或切换到新窗口目标）时，虚拟指针立即出现在该窗口**中心**作为基点（`place`，无滑动动画），之后原地不动。
 - **只在点击时移动**：只有 `click`/`drag` 才带坐标移动指针——沿弧线滑到点击/拖拽起点，落点与真实点击位置一致；`hover`/`mouseMove`/`scroll`/`invoke`/`setValue` 等非点击动作不会把指针拉走。元素级 `click elementId` 尽量按元素中心移动指针，取不到坐标时不动。
-- **Codex 同款光标**：箭头素材就是 Codex 安装包（`WindowsApps\OpenAI.Codex_*\app\resources\webview.asar` 内 `browser-agent-cursor` 组件引用的 46×48 PNG，黑底白描边）原样内嵌、按 Codex 的 23×24 尺寸显示，热点在箭头尖端。所谓「残光」在 Codex 里实际是主题 accent 色（#339cff）的双层 `drop-shadow`（6px 90% + 15px 48%），这里用高斯模糊烘焙成两层光晕同参数还原，没有长拖尾。运动姿态照 Codex：移动时朝速度方向旋转并沿运动方向压扁（快时最多压到 ~0.8），停下回正后在 1.41 秒内 ±12.5° 衰减轻晃；点击/拖拽保留波纹圈。`--capture` 启动参数下允许被截图（调试用），默认 `WDA_EXCLUDEFROMCAPTURE`。
+- **Codex 同款光标**：箭头素材取自 Codex 安装包（`WindowsApps\OpenAI.Codex_*\app\resources\webview.asar` 内 `browser-agent-cursor` 组件引用的 46×48 PNG，黑底白描边），按 23×24 的 1.4 倍（32×33）显示，热点在箭头尖端，固定朝向不旋转不缩放（Codex 桌面端 `codex-computer-use.exe` 用的是 Direct2D 矢量箭头 + fog 模糊光晕 + 运动路径；本实现用素材 + 高斯模糊光晕近似）。光晕是主题 accent 色（#339cff）的双层 drop-shadow（6px 90% + 15px 48%）；移动时身后带一道蓝色残光拖尾（外雾光 + 中层 + 亮芯，头部亮点，沿轨迹由粗到细，停下后约 0.5 秒消散）。点击/拖拽保留波纹圈。`--capture` 允许被截图（调试用），默认 `WDA_EXCLUDEFROMCAPTURE`。
 
 ## 前台归还（foreground return）
 
