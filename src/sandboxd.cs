@@ -253,12 +253,20 @@ class SandboxD
         try { if (File.Exists(p)) File.Delete(p); } catch { }
     }
 
+static string LivePidFile { get { return Path.Combine(StateDir, "sandbox_live_pid.txt"); } }
+    static string StaticPidFile { get { return Path.Combine(StateDir, "sandbox_static_pid.txt"); } }
+    static string LiveStopFile { get { return Path.Combine(StateDir, "sandbox_preview_stop.txt"); } }
+    static string StaticStopFile { get { return Path.Combine(StateDir, "sandbox_static_stop.txt"); } }
+
     static void CleanupLiveFiles()
     {
+        // sandbox_preview_state.txt is a UI preference (window position/mode/size)
+        // like the foreground preview_state.txt; keep it across sessions.
         DeleteIfExists(Path.Combine(StateDir, "sandbox_live.png"));
-        DeleteIfExists(Path.Combine(StateDir, "sandbox_live_pid.txt"));
-        DeleteIfExists(Path.Combine(StateDir, "sandbox_preview_stop.txt"));
-        DeleteIfExists(Path.Combine(StateDir, "sandbox_preview_state.txt"));
+        DeleteIfExists(LivePidFile);
+        DeleteIfExists(StaticPidFile);
+        DeleteIfExists(LiveStopFile);
+        DeleteIfExists(StaticStopFile);
         try
         {
             foreach (string f in Directory.GetFiles(StateDir, "sandbox_live_*_tmp.png")) DeleteIfExists(f);
@@ -266,37 +274,63 @@ class SandboxD
         catch { }
     }
 
-    static void StopLivePreview()
+    static bool ProcessAlive(int pid)
     {
-        string pidFile = Path.Combine(StateDir, "sandbox_live_pid.txt");
-        string stopFile = Path.Combine(StateDir, "sandbox_preview_stop.txt");
-        try { File.WriteAllText(stopFile, "1"); } catch { }
+        try { Process p = Process.GetProcessById(pid); p.Refresh(); return !p.HasExited; }
+        catch { return false; }
+    }
+
+    static void StopPreviewWindow(string pidFile, string stopFile, string exeName, string titlePart, bool wait)
+    {
+        try { Directory.CreateDirectory(StateDir); File.WriteAllText(stopFile, "1"); } catch { }
         int pid = 0;
         try { if (File.Exists(pidFile)) int.TryParse(File.ReadAllText(pidFile).Trim(), out pid); } catch { }
-        if (pid > 0)
+        if (wait && pid > 0)
         {
-            for (int i = 0; i < 10; i++)
+            // Give the preview a moment to observe the stop flag and close itself.
+            for (int i = 0; i < 8; i++)
             {
-                try { Process.GetProcessById(pid); System.Threading.Thread.Sleep(150); } catch { pid = 0; break; }
-            }
-            if (pid > 0)
-            {
-                try
-                {
-                    Process p = Process.GetProcessById(pid);
-                    if (string.Equals(p.ProcessName, "powershell", StringComparison.OrdinalIgnoreCase))
-                    {
-                        p.CloseMainWindow();
-                        System.Threading.Thread.Sleep(300);
-                        try { Process.GetProcessById(pid).Kill(); } catch { }
-                    }
-                }
-                catch { }
+                if (!ProcessAlive(pid)) { pid = 0; break; }
+                System.Threading.Thread.Sleep(100);
             }
         }
-        System.Threading.Thread.Sleep(150);
+        if (pid > 0)
+        {
+            try
+            {
+                Process p = Process.GetProcessById(pid);
+                p.Refresh();
+                bool nameOk = string.Equals(p.ProcessName, exeName, StringComparison.OrdinalIgnoreCase);
+                string title = "";
+                try { title = p.MainWindowTitle ?? ""; } catch { }
+                bool titleOk = string.IsNullOrEmpty(titlePart) || title.IndexOf(titlePart, StringComparison.Ordinal) >= 0;
+                if (nameOk && titleOk)
+                {
+                    try { p.CloseMainWindow(); } catch { }
+                    System.Threading.Thread.Sleep(250);
+                    try { Process p2 = Process.GetProcessById(pid); p2.Kill(); } catch { }
+                }
+            }
+            catch { }
+        }
         DeleteIfExists(pidFile);
         DeleteIfExists(stopFile);
+    }
+
+    static void StopLivePreview()
+    {
+        StopPreviewWindow(LivePidFile, LiveStopFile, "preview-host", "Win Do 隔离桌面", true);
+    }
+
+    static void StopStaticPreview()
+    {
+        StopPreviewWindow(StaticPidFile, StaticStopFile, "powershell", "隔离桌面", false);
+    }
+
+    static void StopAllPreviews()
+    {
+        StopLivePreview();
+        StopStaticPreview();
     }
 
     static void CleanupProfile()
@@ -334,10 +368,99 @@ class SandboxD
         CleanupProfile();
     }
 
+    static bool BridgeAlive(int port)
+    {
+        string r = SendAction(port, "{\"_ping\":true}", 500);
+        return r != null && r.Contains("pong");
+    }
+
+    static bool WaitBridgeReady(int port, int timeoutMs)
+    {
+        int waited = 0;
+        while (waited < timeoutMs)
+        {
+            if (BridgeAlive(port)) return true;
+            System.Threading.Thread.Sleep(150);
+            waited += 150;
+        }
+        return BridgeAlive(port);
+    }
+
+    static bool StartLivePreview(int port, out int livePid)
+    {
+        livePid = 0;
+        string exe = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "preview-host.exe"));
+        if (!File.Exists(exe)) return false;
+        try
+        {
+            DeleteIfExists(LiveStopFile);
+            ProcessStartInfo psi = new ProcessStartInfo(exe, "--mode sandbox --port " + port);
+            psi.UseShellExecute = true;
+            psi.WindowStyle = ProcessWindowStyle.Normal;
+            Process lp = Process.Start(psi);
+            if (lp == null) return false;
+            livePid = lp.Id;
+            try { File.WriteAllText(LivePidFile, lp.Id.ToString()); } catch { }
+            System.Threading.Thread.Sleep(300);
+            try { lp.Refresh(); return !lp.HasExited; } catch { return true; }
+        }
+        catch { return false; }
+    }
+
+    static bool EnsureLivePreview(int port, out int livePid)
+    {
+        livePid = 0;
+        try
+        {
+            if (File.Exists(LivePidFile))
+            {
+                int pid = 0;
+                int.TryParse(File.ReadAllText(LivePidFile).Trim(), out pid);
+                if (pid > 0)
+                {
+                    try
+                    {
+                        Process p = Process.GetProcessById(pid);
+                        p.Refresh();
+                        if (!p.HasExited && string.Equals(p.ProcessName, "preview-host", StringComparison.OrdinalIgnoreCase)
+                            && (p.MainWindowTitle ?? "").IndexOf("Win Do 隔离桌面", StringComparison.Ordinal) >= 0)
+                        {
+                            livePid = pid;
+                            return true;
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+        catch { }
+        return StartLivePreview(port, out livePid);
+    }
+
+    static bool StartStaticPreview()
+    {
+        string ps1 = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "sandbox-preview.ps1"));
+        if (!File.Exists(ps1)) return false;
+        try
+        {
+            DeleteIfExists(StaticStopFile);
+            ProcessStartInfo psi = new ProcessStartInfo("powershell.exe",
+                "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File \"" + ps1 + "\"");
+            psi.UseShellExecute = true;
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+            Process p = Process.Start(psi);
+            if (p == null) return false;
+            try { File.WriteAllText(StaticPidFile, p.Id.ToString()); } catch { }
+            System.Threading.Thread.Sleep(250);
+            try { p.Refresh(); return !p.HasExited; } catch { return true; }
+        }
+        catch { return false; }
+    }
+
     static int Main(string[] args)
     {
         try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
-        if (args.Length == 0) { Console.WriteLine("{\"ok\":false,\"error\":\"usage: sandboxd.exe ensure|bridge <port>|run <cmdline>|finish ok|incomplete [port]|destroy\"}"); return 0; }
+        if (args.Length == 0) { Console.WriteLine("{\"ok\":false,\"error\":\"usage: sandboxd.exe ensure|bridge <port>|preview <port>|run <cmdline>|finish ok|incomplete [port]|destroy|status\"}"); return 0; }
         string cmd = args[0].ToLowerInvariant();
         if (cmd == "ensure")
         {
@@ -350,8 +473,17 @@ class SandboxD
         if (cmd == "bridge")
         {
             int port = args.Length > 1 ? int.Parse(args[1]) : 47824;
+            // Reuse a live bridge: only make sure the preview window exists; never wipe the desktop.
+            if (BridgeAlive(port))
+            {
+                int existingPid = 0;
+                bool lpExisting = EnsureLivePreview(port, out existingPid);
+                Console.WriteLine("{\"ok\":true,\"reused\":true,\"port\":" + port + ",\"desktop\":" + Q(DesktopPath)
+                    + ",\"livePreview\":" + (lpExisting ? "true" : "false") + "}");
+                return 0;
+            }
             // Fresh session: clear any leftovers from an earlier isolated-desktop run.
-            StopLivePreview();
+            StopAllPreviews();
             SendAction(port, "{\"action\":\"stop\"}", 800);
             CleanupDesktop();
             CleanupSessionFiles(true);
@@ -371,28 +503,20 @@ class SandboxD
             CloseDesktop(h);
             if (!ok) { Console.WriteLine("{\"ok\":false,\"error\":\"CreateProcess failed\",\"win32\":" + err + "}"); return 0; }
             RecordPid(pid, "bridge:" + port);
+            bool ready = WaitBridgeReady(port, 5000);
             // Open the live preview window on the user's desktop so the hidden desktop is visible.
-            bool livePreview = false;
-            string livePs1 = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "sandbox-live-preview.ps1"));
-            if (File.Exists(livePs1))
-            {
-                try
-                {
-                    DeleteIfExists(Path.Combine(StateDir, "sandbox_preview_stop.txt"));
-                    ProcessStartInfo psi = new ProcessStartInfo("powershell.exe",
-                        "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File \"" + livePs1 + "\" -Port " + port);
-                    psi.UseShellExecute = false;
-                    psi.CreateNoWindow = true;
-                    Process lp = Process.Start(psi);
-                    if (lp != null)
-                    {
-                        livePreview = true;
-                        try { File.WriteAllText(Path.Combine(StateDir, "sandbox_live_pid.txt"), lp.Id.ToString()); } catch { }
-                    }
-                }
-                catch { }
-            }
-            Console.WriteLine("{\"ok\":true,\"pid\":" + pid + ",\"port\":" + port + ",\"desktop\":" + Q(DesktopPath) + ",\"livePreview\":" + (livePreview ? "true" : "false") + "}");
+            int livePid;
+            bool livePreview = StartLivePreview(port, out livePid);
+            Console.WriteLine("{\"ok\":true,\"pid\":" + pid + ",\"port\":" + port + ",\"desktop\":" + Q(DesktopPath)
+                + ",\"ready\":" + (ready ? "true" : "false") + ",\"livePreview\":" + (livePreview ? "true" : "false") + "}");
+            return 0;
+        }
+        if (cmd == "preview")
+        {
+            int port = args.Length > 1 ? int.Parse(args[1]) : 47824;
+            int livePid;
+            bool livePreview = EnsureLivePreview(port, out livePid);
+            Console.WriteLine("{\"ok\":true,\"port\":" + port + ",\"livePreview\":" + (livePreview ? "true" : "false") + "}");
             return 0;
         }
         if (cmd == "run")
@@ -427,7 +551,7 @@ class SandboxD
         }
         if (cmd == "destroy")
         {
-            StopLivePreview();
+            StopAllPreviews();
             string dres = CleanupDesktop();
             CleanupSessionFiles(true);
             Console.WriteLine("{\"ok\":true," + dres.TrimStart('{').TrimEnd('}') + "}");
@@ -437,7 +561,7 @@ class SandboxD
         {
             string status = args.Length > 1 ? args[1].ToLowerInvariant() : "ok";
             int port = args.Length > 2 ? int.Parse(args[2]) : 47824;
-            StopLivePreview();
+            StopAllPreviews();
             string stopRes = SendAction(port, "{\"action\":\"stop\"}", 1500);
             System.Threading.Thread.Sleep(700);
             string destroyRes = CleanupDesktop();
@@ -450,19 +574,7 @@ class SandboxD
                 CleanupLiveFiles();
                 CleanupProfile();
                 DeleteIfExists(PidFile);
-                string ps1 = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "sandbox-preview.ps1"));
-                if (File.Exists(ps1))
-                {
-                    try
-                    {
-                        ProcessStartInfo psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File \"" + ps1 + "\"");
-                        psi.UseShellExecute = false;
-                        psi.CreateNoWindow = true;
-                        Process p = Process.Start(psi);
-                        previewOpened = p != null;
-                    }
-                    catch { }
-                }
+                previewOpened = StartStaticPreview();
                 if (!previewOpened) CleanupSessionFiles(true);
             }
             else

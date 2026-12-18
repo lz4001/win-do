@@ -13,15 +13,15 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.WIN_DO_PORT || 47823);
 const HOST = '127.0.0.1';
-const IDLE_MS = 600000;
-const PREVIEW_IDLE_MS = 60000;
+const IDLE_MS = Number(process.env.WIN_DO_IDLE_MS || 600000);
+const PREVIEW_IDLE_MS = Number(process.env.WIN_DO_PREVIEW_IDLE_MS || 60000);
 const OWNER = 'doubao';
 
 const CUA_DIR = path.join(HERE, 'dsh', 'cua-windows');
 const CUA_EXE = path.join(CUA_DIR, 'dsh-cua-windows.exe');
 const ANIM_DIR = path.join(HERE, 'dsh', 'animator');
 const ANIM_EXE = path.join(ANIM_DIR, 'dsh-cua-animator.exe');
-const PREVIEW_PS1 = path.join(HERE, 'preview.ps1');
+const PREVIEW_EXE = path.join(HERE, 'bin', 'preview-host.exe');
 const WINENUM_EXE = path.join(HERE, 'bin', 'winenum.exe');
 const WINNATIVE_EXE = path.join(HERE, 'bin', 'winnative.exe');
 const CURSOR_EXE = path.join(HERE, 'bin', 'virtual-cursor.exe');
@@ -630,14 +630,13 @@ class PreviewManager {
     const title = (row.title || row.app || 'AI 视角').slice(0, 120);
     const titleB64 = Buffer.from(title, 'utf8').toString('base64');
 
-    const proc = spawn('powershell.exe', [
-      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden',
-      '-File', PREVIEW_PS1,
-      '-Hwnd', hwnd,
-      '-TitleB64', titleB64,
-      '-CmdFile', cmdFile,
-      '-StatusFile', statusFile,
-      '-LongEdge', '360',
+    const proc = spawn(PREVIEW_EXE, [
+      '--mode', 'foreground',
+      '--hwnd', hwnd,
+      '--title-b64', titleB64,
+      '--cmd-file', cmdFile,
+      '--status-file', statusFile,
+      '--long-edge', '360',
     ], { cwd: HERE, windowsHide: true, stdio: 'ignore' });
 
     const entry = { proc, hwnd, title, timer: null, stopping: false, cmdFile, statusFile, detached: false, lastTouch: Date.now() };
@@ -667,13 +666,10 @@ class PreviewManager {
   sendTarget(row) {
     const e = this.entry;
     if (!e) return;
-    const title = (row.title || row.app || 'AI 视角').slice(0, 120);
+    const title = (row.title || row.app || 'AI 视角').replace(/[\r\n]+/g, ' ').slice(0, 120);
     e.title = title;
-    const payload = JSON.stringify({
-      seq: ++this.seq,
-      hwnd: String(row.hwnd),
-      title,
-    });
+    // Plain 3-line protocol read by preview-host.exe (seq / hwnd / title).
+    const payload = `${++this.seq}\n${String(row.hwnd)}\n${title}\n`;
     try {
       const tmp = `${e.cmdFile}.tmp`;
       fs.writeFileSync(tmp, payload, 'utf8');
@@ -759,8 +755,8 @@ let windowCache = { ts: 0, rows: [] };
 let lastActivity = Date.now();
 let idleHandled = false;
 const NO_IDLE = !!process.env.WIN_DO_NO_IDLE; // test mode: keep preview/highlight alive
-const SOFT_IDLE_MS = NO_IDLE ? 24 * 3600 * 1000 : 20000;
-const DETACHED_IDLE_MS = NO_IDLE ? 24 * 3600 * 1000 : 120000;
+const SOFT_IDLE_MS = NO_IDLE ? 24 * 3600 * 1000 : Number(process.env.WIN_DO_SOFT_IDLE_MS || 20000);
+const DETACHED_IDLE_MS = NO_IDLE ? 24 * 3600 * 1000 : Number(process.env.WIN_DO_DETACHED_IDLE_MS || 120000);
 
 function clearNativeCaches() {
   appCache.clear();
@@ -1258,7 +1254,9 @@ async function handleActionInner(args) {
         const tmpFile = path.join(STATE_DIR, `sandbox_live_${process.pid}_tmp.png`);
         let got = false;
         try {
-          const res = await windowCall(row, 'screenshot', { appHandle: row.appHandle, windowId: row.windowId });
+          // Direct capture: no preview touch, no border animator, no user cursor.
+          await getAppForRow(row);
+          const res = await helper.call('screenshot', { appHandle: row.appHandle, windowId: row.windowId });
           const b64 = res && res.data ? res.data : '';
           if (b64) { fs.writeFileSync(tmpFile, Buffer.from(b64, 'base64')); got = true; }
         } catch (e) {}
@@ -1816,6 +1814,7 @@ async function shutdown(reason) {
 }
 
 let chain = Promise.resolve();
+let liveframeQueued = false;
 function enqueue(fn) {
   const next = chain.then(fn, fn);
   chain = next.catch(() => {});
@@ -1823,7 +1822,6 @@ function enqueue(fn) {
 }
 
 function startServer() {
-  fs.writeFileSync(PID_FILE, String(process.pid));
   server = net.createServer(conn => {
     let buf = '';
     conn.setEncoding('utf8');
@@ -1835,8 +1833,6 @@ function startServer() {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        lastActivity = Date.now();
-        idleHandled = false;
         let req;
         try { req = JSON.parse(line); } catch (e) {
           conn.write(JSON.stringify({ ok: false, error: 'bad json: ' + e.message }) + '\n');
@@ -1844,28 +1840,48 @@ function startServer() {
         }
         if (req._ping) { conn.write(JSON.stringify({ ok: true, pong: true }) + '\n'); continue; }
         if (req._stop) req.action = 'stop';
+        const isLive = req.action === 'liveframe';
+        if (isLive) {
+          // Live preview polling must not keep the bridge alive and must not queue up
+          // behind slow actions: drop frames while one is already waiting.
+          if (liveframeQueued) { conn.write(JSON.stringify({ ok: true, skipped: true }) + '\n'); continue; }
+          liveframeQueued = true;
+        } else {
+          lastActivity = Date.now();
+          idleHandled = false;
+        }
         enqueue(async () => {
-          if (req.action === 'stop') {
-            conn.write(JSON.stringify({ ok: true, stopped: true }) + '\n', () => shutdown('stop action'));
-            return;
-          }
-          let resp;
           try {
-            resp = await handleAction(req);
-          } catch (e) {
-            resp = { ok: false, error: e.message || String(e), code: e.code || undefined };
-            log('[action error]', req.action, e.message);
+            if (req.action === 'stop') {
+              conn.write(JSON.stringify({ ok: true, stopped: true }) + '\n', () => shutdown('stop action'));
+              return;
+            }
+            let resp;
+            try {
+              resp = await handleAction(req);
+            } catch (e) {
+              resp = { ok: false, error: e.message || String(e), code: e.code || undefined };
+              log('[action error]', req.action, e.message);
+            }
+            try { conn.write(JSON.stringify(resp) + '\n'); } catch {}
+          } finally {
+            if (isLive) liveframeQueued = false;
           }
-          try { conn.write(JSON.stringify(resp) + '\n'); } catch {}
         });
       }
     });
   });
   server.on('error', err => {
-    log('[server error]', err.message);
+    log('[server error]', PORT, err.code || '', err.message);
+    try {
+      if (fs.existsSync(PID_FILE) && fs.readFileSync(PID_FILE, 'utf8').trim() === String(process.pid)) fs.unlinkSync(PID_FILE);
+    } catch {}
     process.exit(1);
   });
-  server.listen(PORT, HOST, () => log('[server listening]', PORT, 'pid', process.pid));
+  server.listen(PORT, HOST, () => {
+    try { fs.writeFileSync(PID_FILE, String(process.pid)); } catch {}
+    log('[server listening]', PORT, 'pid', process.pid);
+  });
   setInterval(() => {
     if (shuttingDown) return;
     const now = Date.now();

@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "updated": "2026-12-18",
+  "recipes": [
+    {
+      "id": "taobao-edge-cart",
+      "title": "淘宝：按关键词/价格区间本地 CDP 批量搜索筛选加购（本机 Edge）",
+      "triggers": ["淘宝", "加购", "加入购物车", "扔购物车", "放购物车", "价格区间", "本机 Edge"],
+      "file": "taobao-edge-cart.md",
+      "updated": "2026-12-17",
+      "hits": 0
+    },
+    {
+      "id": "taobao-cart-delete",
+      "title": "淘宝：购物车识别前 N 项并按关键词删除（本机 Edge）",
+      "triggers": ["淘宝购物车", "购物车前10", "购物车前十", "删购物车", "删除购物车", "清购物车", "删商品", "全删"],
+      "file": "taobao-cart-delete.md",
+      "updated": "2026-12-17",
+      "hits": 0
+    }
+  ]
+}
