@@ -1,0 +1,22 @@
+# dsh-windows-parallel-mcp bundle patch.
+#
+# 形态 A（DSH 原生插件）的装配行：把本包作为一行追加进 profile 装配树，由宿主直接
+# 注册 `wpm` 工具。这里**没有 bridge row、没有 transport: stdio、没有 MCP server**——
+# 那是形态 B。所有者 2026-11-19 选了 A，见 spec.md R3.1′。
+#
+# 纯新增行，不替换任何官方 entry。唯一子进程是 PowerShell 引擎 worker，两种形态都需要它，
+# 且只在第一次工具调用时才启动（lib/engine.js 的 lazy start）。
+#
+# 出厂不写 disabled：用户装上这个包就是想要这个工具。开关在设置面（`enabled` 配置项，
+# volatile → 热生效），而不是靠装配行把它藏起来——藏起来的结果是「装了但模型看不见」，
+# 那是最难诊断的一类故障。
+- insert:
+    - id: windows-parallel
+      name: dsh-windows-parallel-mcp
+    # 随包 skill（形态 A 的第 2 行）：`wpm-desktop` 的操作手法 —— 坐标契约、通道代价、
+    # 读回验证、九个实测配方。**与上一行是两个独立插件行**：上一行注册工具，这一行只注册
+    # skill provider 与系统提示段。加它是因为工具 description 只能承载"契约"，而"流程"
+    # （读帧 → 桥坐标 → 点 → 读回）不该每轮都出现在 prompt 里，也不该每次会话重新发现。
+    # 子路径行合法；只有 client 行必须用裸包名（见 dsh-browser-cdp 的同处注释）。
+    - id: windows-parallel-skill
+      name: "dsh-windows-parallel-mcp/skill"
