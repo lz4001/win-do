@@ -1,5 +1,13 @@
 # Changelog
 
+## 未发布（累积中，发版时统一升 VERSION）
+
+### 窗口身份判定（修 PWA 冒充浏览器）
+- `src/winenum.cs`：每个窗口新增 `kind` 字段（`browser` / `pwa` / `webview` / `app`），按进程命令行判定——`--app-id=`、`--app=`、`--kiosk`、`--embedded-browser`、`--source-shortcut=` 出现即判为 `pwa`，`msedgewebview2.exe` 判为 `webview`；命令行读不到（进程正在退出/权限受限）时退回标题判据，并先归一化零宽字符。命令行按 pid 缓存，避免重复 WMI 查询。
+- `server.mjs` 的 `windows`：返回值带上 `kind`；`app` 命中 edge/chrome/browser 时默认剔除 `pwa`/`webview`，被剔除的放 `skipped[]`，全部被剔除时附 `hint` 提示改用 `launch`；新增 `kind` 过滤与 `includeFakeBrowser` 开关。
+- 新增配方 `recipes/edge-window-select.md`（选对真 Edge 窗口的三条判据与流程）。
+- 起因：把任务栏 DeepSeek 的 PWA 窗口当成 Edge 操作（同为 `msedge.exe` 进程）。
+
 ## 1.1.0 - 2026-12-18
 
 ### 轻量化与去重

@@ -4,7 +4,7 @@
 
 | action | 参数 | 说明 |
 |---|---|---|
-| `windows` | `visibleOnly? app? title?` | 列窗口：hwnd/windowId/app/title/pid/exe/bounds/isOnScreen/minimized/foreground |
+| `windows` | `visibleOnly? app? title? kind? includeFakeBrowser?` | 列窗口：hwnd/windowId/app/title/pid/exe/kind/bounds/isOnScreen/minimized/foreground。`kind`：`browser`（真浏览器）/`pwa`（Edge·Chrome 应用模式网页应用）/`webview`（WebView2 宿主）/`app`（其它）。`app` 命中 edge/chrome/browser 时**默认剔除 pwa+webview**，被剔除的放在 `skipped[]`；一个都不剩还带 `hint`。`kind:"browser"` 可直接筛；`includeFakeBrowser:true` 才把组件窗口一起返回 |
 | `monitors` | — | 显示器 bounds/workingArea/primary/deviceName |
 | `snapshot` | `hwnd maxElements? maxDepth? interactableOnly? find? root? depth? sinceSnapId?` | 窗口 UIA 树；返回 `snapId`/`snapshotId`/`tree`/`elements[{label,elementId,controlType,name,automationId}]`/`count`；`sinceSnapId` 返回 diff；`find` 正则过滤；`root` 子树；`interactableOnly:true` 只留带 patterns 节点 |
 | `screenshot` | `hwnd` 或 `fullScreen:true`；`region? [x,y,w,h] maxWidth? maxEdge?` | 存 `%LOCALAPPDATA%\win-do\shots\`；返回 `shotId/path/width/height/imageSize/scale/screenRect/bounds/regionApplied`；`scale`≈图像像素÷窗口物理像素；`space:"image"`+`shotId` 自动换算 |

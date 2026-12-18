@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -70,6 +71,68 @@ class WinEnum
             return "";
         }
         finally { CloseHandle(h); }
+    }
+
+    // pid -> command line (empty string when unavailable). Chromium PWA/app-mode
+    // windows share the same exe as the browser, so the command line is the only
+    // reliable way to tell a real browser window from an installed web app.
+    static Dictionary<uint, string> cmdCache = new Dictionary<uint, string>();
+
+    static string CmdlineOf(uint pid)
+    {
+        string c;
+        if (cmdCache.TryGetValue(pid, out c)) return c;
+        c = "";
+        try
+        {
+            using (ManagementObjectSearcher s = new ManagementObjectSearcher("SELECT CommandLine FROM Win32_Process WHERE ProcessId=" + pid))
+            using (ManagementObjectCollection col = s.Get())
+            {
+                foreach (ManagementBaseObject o in col)
+                {
+                    object v = o["CommandLine"];
+                    if (v != null) c = v.ToString();
+                    break;
+                }
+            }
+        }
+        catch { c = ""; }
+        cmdCache[pid] = c;
+        return c;
+    }
+
+    // browser = 真正的浏览器窗口；pwa = 应用模式/PWA 窗口；webview = WebView2 宿主
+    // 窗口；app = 其它普通应用窗口。
+    static string KindOf(string exe, uint pid, string title)
+    {
+        string name = "";
+        try { name = System.IO.Path.GetFileName(exe ?? "").ToLowerInvariant(); } catch { name = ""; }
+        if (name == "msedgewebview2.exe") return "webview";
+        bool chromium = name == "msedge.exe" || name == "chrome.exe" || name == "brave.exe" ||
+                        name == "vivaldi.exe" || name == "opera.exe" || name == "thorium.exe";
+        if (!chromium) return "app";
+        string c = CmdlineOf(pid);
+        if (c.Length > 0)
+        {
+            string lc = c.ToLowerInvariant();
+            if (lc.Contains("--app-id=") || lc.Contains("--app=") || lc.Contains("--kiosk") ||
+                lc.Contains("--embedded-browser") || lc.Contains("--source-shortcut="))
+                return "pwa";
+            return "browser";
+        }
+        // 命令行读不到（进程正在退出或权限受限）时退回标题判据：浏览器窗口标题一定以
+        // "Microsoft Edge" / "Google Chrome" 结尾。标题里可能夹零宽字符，先归一化。
+        StringBuilder norm = new StringBuilder();
+        foreach (char ch in (title ?? ""))
+        {
+            if (char.IsWhiteSpace(ch) || ch < 0x20 || ch == '\u200B' || ch == '\uFEFF' || ch == '\u00A0') continue;
+            norm.Append(ch);
+        }
+        string n2 = norm.ToString();
+        if (n2.IndexOf("MicrosoftEdge", StringComparison.OrdinalIgnoreCase) < 0 &&
+            n2.IndexOf("GoogleChrome", StringComparison.OrdinalIgnoreCase) < 0)
+            return "pwa";
+        return "browser";
     }
 
     static bool RectIntersectsVirtual(RECT r)
@@ -182,6 +245,7 @@ class WinEnum
             GetClassName(h, cls, cls.Capacity);
             string row = "{\"hwnd\":\"" + h.ToInt64() + "\",\"title\":\"" + Esc(t) + "\",\"class\":\"" + Esc(cls.ToString()) +
                 "\",\"pid\":" + pid + ",\"exe\":\"" + Esc(exe) + "\",\"app\":\"" + Esc(app) +
+                "\",\"kind\":\"" + KindOf(exe, pid, t) +
                 "\",\"bounds\":{\"x\":" + r.Left + ",\"y\":" + r.Top + ",\"width\":" + w + ",\"height\":" + hgt +
                 "},\"isOnScreen\":" + (onScreen ? "true" : "false") + ",\"minimized\":" + (min ? "true" : "false") +
                 ",\"foreground\":" + (h == fg ? "true" : "false") + "}";

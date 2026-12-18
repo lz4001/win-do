@@ -3,6 +3,14 @@
   "updated": "2026-12-18",
   "recipes": [
     {
+      "id": "edge-window-select",
+      "title": "选对本机 Edge 浏览器窗口：排除 PWA/WebView 组件（DeepSeek 等网页应用）",
+      "triggers": ["本机 Edge", "打开浏览器", "操作 Edge", "windows app msedge", "PWA", "网页应用", "DeepSeek 窗口"],
+      "file": "edge-window-select.md",
+      "updated": "2026-12-18",
+      "hits": 0
+    },
+    {
       "id": "taobao-edge-cart",
       "title": "淘宝：按关键词/价格区间本地 CDP 批量搜索筛选加购（本机 Edge）",
       "triggers": ["淘宝", "加购", "加入购物车", "扔购物车", "放购物车", "价格区间", "本机 Edge"],

@@ -1171,12 +1171,21 @@ async function handleActionInner(args) {
     case 'windows': {
       const rows = await enumerateWindows(true);
       let out = rows.map(r => ({
-        hwnd: r.hwnd, windowId: r.hwnd, app: r.app, appId: r.exe || r.app,
+        hwnd: r.hwnd, windowId: r.hwnd, app: r.app, appId: r.exe || r.app, kind: r.kind || 'app',
         title: r.title, pid: r.pid, exe: r.exe,
         bounds: r.bounds, isOnScreen: r.isOnScreen !== false,
         minimized: !!r.minimized, foreground: !!r.foreground,
       }));
       if (args.visibleOnly) out = out.filter(r => r.isOnScreen);
+      // PWA / WebView 组件与浏览器同进程名（msedge.exe / msedgewebview2.exe），
+      // 按 app 查询浏览器时必须先剔除，否则会把“装成桌面应用的网页”误当成 Edge。
+      let skipped = [];
+      const looksLikeBrowser = args.app && /edge|chrome|browser|brave/i.test(String(args.app));
+      if (looksLikeBrowser && args.includeFakeBrowser !== true) {
+        skipped = out.filter(r => r.kind === 'pwa' || r.kind === 'webview')
+          .map(r => ({ hwnd: r.hwnd, title: r.title, app: r.app, kind: r.kind, minimized: r.minimized }));
+        out = out.filter(r => r.kind !== 'pwa' && r.kind !== 'webview');
+      }
       if (args.app) {
         const q = String(args.app).toLowerCase();
         out = out.filter(r => (r.app || '').toLowerCase().includes(q) || (r.exe || '').toLowerCase().includes(q));
@@ -1185,7 +1194,13 @@ async function handleActionInner(args) {
         const q = String(args.title).toLowerCase();
         out = out.filter(r => (r.title || '').toLowerCase().includes(q));
       }
-      return { ok: true, count: out.length, windows: out };
+      if (args.kind) out = out.filter(r => r.kind === String(args.kind));
+      const res = { ok: true, count: out.length, windows: out };
+      if (skipped.length) res.skipped = skipped;
+      if (looksLikeBrowser && !out.length) {
+        res.hint = '没有可用的浏览器窗口（PWA/WebView 组件不算）：用 launch 新建一个 Edge 窗口后再操作，不要操作 skipped 里的窗口';
+      }
+      return res;
     }
     case 'snapshot': {
       const row = await rowCache();
