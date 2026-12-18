@@ -68,21 +68,28 @@ class VirtualCursorApp
     readonly List<TrailDot> trail = new List<TrailDot>();
     Graphics rg;
 
-    // ===== Codex 风格光标 =====
-    // 素材取自 Codex 安装包 webview.asar 内 browser-agent-cursor 组件引用的 46×48 箭头 PNG（黑底白描边），Codex 以 23×24 显示。
-    const string CODEX_CURSOR_PNG_B64 = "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";
-    const float SPR_TIP_X = 4.9f, SPR_TIP_Y = 4.2f; // 素材箭头尖端（46×48 里的 7,6）按 1.4 缩放后相对图左上角的位置
-    const int SPR_W = 32, SPR_H = 33; // 比 Codex 原始 23×24 放大约 1.4 倍（用户要求稍大一点）
+    // ===== Codex 光标（从 codex-computer-use.exe 逆向出的原生矢量素材与绘制参数） =====
+    // Codex 桌面操控光标不是位图，而是 Direct2D 矢量路径：归一化坐标 13 点多边形，
+    // 画在 18 逻辑像素的盒子里（画布 126 逻辑像素，盒原点偏移 58.5），按 dpi/96 缩放。
+    // 填充：RGB(0.03,0.03,0.03) 不透明；描边：白色 alpha 0.8，线宽 2 逻辑像素（随盒子等比）。
+    // 光晕（fog）：对光标形状做高斯模糊得到的柔光（此处沿用 accent #339cff 双层：σ3/0.90、σ7.5/0.48）。
+    const float ART_BOX = 18f;          // Codex 原始矢量盒边长（逻辑像素）
+    const float ART_STROKE = 2f;        // Codex 描边线宽（逻辑像素，= 2/18 盒）
+    const float ART_DPR = 26f;          // win-do 显示尺寸：比 Codex 原始 18px 稍大一点（用户要求）
+    const int SS = 4;                   // 超采样倍数，矢量先 4× 光栅化再缩回 1×
+    static readonly float[] ART_PTS = new float[] {
+        0.00599f, 0.15864f,  -0.02364f, 0.06456f,  0.06169f, -0.02474f,  0.15158f, 0.00627f,
+        0.87634f, 0.25652f,   0.97594f, 0.29096f,  0.98340f, 0.43547f,   0.88794f, 0.48095f,
+        0.59343f, 0.62108f,   0.45955f, 0.92925f,  0.41611f, 1.02925f,   0.27801f, 1.02146f,
+        0.24510f, 0.91717f };
+    const float ART_MIN_U = -0.10f, ART_MIN_V = -0.10f, ART_SPAN = 1.24f; // 含描边外扩的光栅化范围
+    const float ART_HOT_U = -0.02364f, ART_HOT_V = 0.06456f; // 热点＝箭尖（最左的顶点）
     const float GLOW1_SIGMA = 3.0f;   // Codex: drop-shadow(0 0 6px accent 90%)
     const float GLOW2_SIGMA = 7.5f;   // Codex: drop-shadow(0 0 15px accent 48%)
     const float GLOW1_OPACITY = 0.90f, GLOW2_OPACITY = 0.48f;
     Bitmap sprCursor, sprGlow1, sprGlow2;
     int glow1Pad, glow2Pad;
-    double curRot = 0, rotTarget = 0, wobbleStart = -1e9;
-    double lastStepX = double.NaN, lastStepY = double.NaN;
-    double lastMoveX, lastMoveY;
-    double lastRenderAt = 0;
-    bool wasMoving = false;
+    float sprHotX, sprHotY;
     IntPtr hwnd = IntPtr.Zero;
 
     volatile bool quit = false;
@@ -338,7 +345,6 @@ class VirtualCursorApp
         double now = clock.Elapsed.TotalMilliseconds;
         double dt = Math.Max(1.0, Math.Min(80.0, now - lastTickAt));
         lastTickAt = now;
-        lastMoveX = curX; lastMoveY = curY;
 
         if (seg != null)
         {
@@ -432,23 +438,52 @@ class VirtualCursorApp
     float TX(double wx, int baseX) { return OX + (float)(wx - baseX); }
     float TY(double wy, int baseY) { return OY + (float)(wy - baseY); }
 
-    // ===== Codex 光标素材与光晕烘焙 =====
+    // ===== Codex 光标矢量光栅化 =====
     void EnsureSprites()
     {
         if (sprCursor != null) return;
-        byte[] raw = Convert.FromBase64String(CODEX_CURSOR_PNG_B64);
-        Bitmap src;
-        using (System.IO.MemoryStream ms = new System.IO.MemoryStream(raw)) src = new Bitmap(ms);
-        // 缩到 23×24（Codex 显示尺寸），保留 alpha
-        sprCursor = new Bitmap(SPR_W, SPR_H, PixelFormat.Format32bppArgb);
+        // Codex: 18px 盒子（画布 126 逻辑px，盒原点 58.5）→ 这里按 ART_DPR×SS 放大绘制
+        int S = (int)Math.Round(ART_DPR * SS);           // 每归一化单位的像素数
+        int pad = 10;
+        int B = (int)Math.Ceiling(ART_SPAN * S) + pad * 2;
+        Bitmap hi = new Bitmap(B, B, PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(hi))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.CompositingMode = CompositingMode.SourceOver;
+            g.Clear(Color.FromArgb(0, 0, 0, 0));
+            int n = ART_PTS.Length / 2;
+            PointF[] pts = new PointF[n];
+            for (int i = 0; i < n; i++)
+                pts[i] = new PointF(pad + (ART_PTS[i * 2] - ART_MIN_U) * S, pad + (ART_PTS[i * 2 + 1] - ART_MIN_V) * S);
+            using (GraphicsPath path = new GraphicsPath())
+            {
+                path.AddPolygon(pts);
+                // 填充 RGB(0.03,0.03,0.03) 不透明（Codex 0x3cf5c28f / 0x3f800000）
+                using (SolidBrush fb = new SolidBrush(Color.FromArgb(255, 8, 8, 8))) g.FillPath(fb, path);
+                // 描边 白色 alpha 0.8（0x3f4ccccd），线宽 2/18 盒
+                using (Pen pen = new Pen(Color.FromArgb(204, 255, 255, 255), (ART_STROKE / ART_BOX) * S))
+                {
+                    pen.LineJoin = LineJoin.Round;
+                    g.DrawPath(pen, path);
+                }
+            }
+        }
+        float hxHi = pad + (ART_HOT_U - ART_MIN_U) * S;
+        float hyHi = pad + (ART_HOT_V - ART_MIN_V) * S;
+        int W1 = (int)Math.Round((double)B / SS);
+        sprCursor = new Bitmap(W1, W1, PixelFormat.Format32bppArgb);
         using (Graphics g = Graphics.FromImage(sprCursor))
         {
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.CompositingMode = CompositingMode.SourceCopy;
-            g.DrawImage(src, new Rectangle(0, 0, SPR_W, SPR_H), new Rectangle(0, 0, src.Width, src.Height), GraphicsUnit.Pixel);
+            g.DrawImage(hi, new Rectangle(0, 0, W1, W1), new Rectangle(0, 0, B, B), GraphicsUnit.Pixel);
         }
-        src.Dispose();
+        hi.Dispose();
+        sprHotX = hxHi / SS;
+        sprHotY = hyHi / SS;
         sprGlow1 = BuildGlow(sprCursor, GLOW1_SIGMA, GLOW1_OPACITY, out glow1Pad);
         sprGlow2 = BuildGlow(sprCursor, GLOW2_SIGMA, GLOW2_OPACITY, out glow2Pad);
     }
@@ -568,10 +603,10 @@ class VirtualCursorApp
                 new float[]{1,0,0,0,0}, new float[]{0,1,0,0,0}, new float[]{0,0,1,0,0},
                 new float[]{0,0,0, a, 0}, new float[]{0,0,0,0,1} };
             ia.SetColorMatrix(new ColorMatrix(cm));
-            int anchorL = -(int)Math.Round(SPR_TIP_X), anchorT = -(int)Math.Round(SPR_TIP_Y);
+            int anchorL = -(int)Math.Round(sprHotX), anchorT = -(int)Math.Round(sprHotY);
             if (sprGlow2 != null) rg.DrawImage(sprGlow2, new Rectangle(anchorL - glow2Pad, anchorT - glow2Pad, sprGlow2.Width, sprGlow2.Height), 0, 0, sprGlow2.Width, sprGlow2.Height, GraphicsUnit.Pixel, ia);
             if (sprGlow1 != null) rg.DrawImage(sprGlow1, new Rectangle(anchorL - glow1Pad, anchorT - glow1Pad, sprGlow1.Width, sprGlow1.Height), 0, 0, sprGlow1.Width, sprGlow1.Height, GraphicsUnit.Pixel, ia);
-            if (sprCursor != null) rg.DrawImage(sprCursor, new Rectangle(anchorL, anchorT, SPR_W, SPR_H), 0, 0, SPR_W, SPR_H, GraphicsUnit.Pixel, ia);
+            if (sprCursor != null) rg.DrawImage(sprCursor, new Rectangle(anchorL, anchorT, sprCursor.Width, sprCursor.Height), 0, 0, sprCursor.Width, sprCursor.Height, GraphicsUnit.Pixel, ia);
         }
         rg.Restore(saved);
 
