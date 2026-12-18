@@ -1746,33 +1746,21 @@ async function handleActionInner(args) {
       throw fail('invalid_argument', 'clipboard op must be read|write|clear');
     }
     case 'pageText': {
-      // 页面正文文本：Ctrl+A → Ctrl+C → 读剪贴板，走文字不走截图。
-      // 比「截图 + 视觉识别」快得多（无需出图/看大图），适合看标题、价格、
-      // 列表、结果计数这类文字信息；用完还原剪贴板、取消选区、归还前台。
+      // 页面正文文本：走 UI Automation 的 TextPattern 直接读（winnative doctext），
+      // 不发任何按键、不碰剪贴板、不改选区、不抢前台。比「截图 + 视觉识别」快
+      // 且没有副作用；读不到就如实报 no_text（改用 screenshot），绝不退回 Ctrl+A。
       const row = await rowCache();
       const maxLen = Math.max(500, Math.min(60000, Number(args.maxLength) > 0 ? Math.trunc(Number(args.maxLength)) : 16000));
-      const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
-      const press = async (ka) => windowCall(row, 'pressKey', buildWindowActionParams(row, ka), ka, false);
-      let savedClip = null;
-      try { const c0 = await nativeCall(['clip', 'get', 'text']); if (c0 && c0.ok) savedClip = String(c0.text || ''); } catch {}
-      const prevFg = await getForegroundHwnd();
-      let text = '';
+      let res;
       try {
-        await press({ key: 'A', modifiers: ['CTRL'] });
-        await sleepMs(120);
-        await press({ key: 'C', modifiers: ['CTRL'] });
-        await sleepMs(250);
-        const c = await nativeCall(['clip', 'get', 'text']);
-        text = String((c && c.ok && c.text) || '');
-        if (!text) { await sleepMs(300); const c2 = await nativeCall(['clip', 'get', 'text']); text = String((c2 && c2.ok && c2.text) || ''); }
-        try { await press({ key: 'HOME' }); } catch {} // 取消整页选区，避免下次输入替换整页
-      } finally {
-        try { if (savedClip !== null) await nativeCall(['clip', 'set', savedClip]); else await nativeCall(['clip', 'clear']); } catch {}
-        await returnFocus(row, prevFg);
-        armForegroundGuard(row, prevFg);
+        res = await nativeCall(['doctext', String(row.windowId), String(Math.min(200000, maxLen + 1))], 15000);
+      } catch (e) {
+        throw fail((e && e.code) || 'no_text', String((e && e.message) || e));
       }
+      if (!res || !res.ok) throw fail((res && res.code) || 'no_text', (res && res.error) || 'no text from window');
+      const text = String(res.text || '');
       return {
-        ok: true, windowId: row.windowId, title: row.title || '',
+        ok: true, windowId: row.windowId, title: row.title || '', source: 'uia',
         length: text.length, truncated: text.length > maxLen,
         text: text.length > maxLen ? text.slice(0, maxLen) : text,
       };

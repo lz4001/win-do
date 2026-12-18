@@ -6,7 +6,7 @@
 - `server.mjs`：`restoreOnlyIfOurs` → `returnFocus` + 4.2 秒延迟守卫 `armForegroundGuard`。判定「是不是我们抢的前台」从「必须是目标窗口树」放宽为「目标窗口树 / 同 pid 的兄弟窗口 / 预览窗」；归还尝试 5 次×70ms；新标签加载、刷新、浏览器自己 Activate 这类晚几百毫秒才发生的抢前台，由守卫每 130ms 盯一眼再还（守卫只认目标窗口树/预览窗）；动作执行中（`guiBusy`）守卫不插手；用户自己切走的（前台不沾边）永远不动。
 - `src/winenum.cs`：`--serve` 管道新增 `idle`（`GetLastInputInfo`）与 `pid <hwnd>` 两条快命令，供归还逻辑 1ms 级查询。
 - `server.mjs`：`launch` 拉起应用后若新窗口抢了前台，也还回原窗口。
-- 新 action `pageText`：Ctrl+A→Ctrl+C→读剪贴板→还原剪贴板并取消选区，直接返回页面正文文字；验证标题/价格/列表这类文字信息不必截图走视觉识别，快且省 token。
+- 新 action `pageText`：经 `winnative doctext`（UI Automation TextPattern）只读返回页面正文文字；验证标题/价格/列表这类文字信息不必截图走视觉识别，快且省 token。**不用键盘、不碰剪贴板、不产生选区、不动前台**（初版曾用 Ctrl+A→Ctrl+C→HOME 取消选区，发现在 Edge 里 HOME 不会取消整页选区、且按键存在落到别的窗口的风险，已整条移除）。
 - 起因：一次京东加购过程中前台被抢 6~7 次（新建标签页、点购物车、刷新等时刻）没有还回来；且全程截图+视觉识别太慢。
 
 ### 预览窗位置记忆 / 焦点归还 / 多余标签页

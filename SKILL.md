@@ -78,7 +78,7 @@ $cli = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\
 
 ## 防踩坑
 - `OBSERVATION_REQUIRED`：坐标动作前先 `snapshot`/`screenshot`。
-- Edge 网页正文不在 UIA 树：读文字用 `pageText`（Ctrl+A→Ctrl+C→读剪贴板），或 `pressKey Ctrl+A` → `Ctrl+C` → `clipboard read`；用后取消选区并恢复/清空剪贴板；后台点击后以截图/文本/计数确认结果（淘宝购物车删除走商品右侧“删除”文字链）。
+- 读页面文字用 `pageText`（UI Automation TextPattern 只读，不发键、不碰剪贴板、无选区）；**禁止用 Ctrl+A 全选复制来读页面**——按 `HOME` 取消不了浏览器选区，会把整页留在全选状态。`pageText` 读不到就改 `screenshot`；后台点击后以截图/文本/计数确认结果（淘宝购物车删除走商品右侧“删除”文字链）。
 - **提速**：验证标题/价格/列表/计数等文字信息优先 `pageText`，不要每步都 `screenshot` 再靠视觉识别；必须看图时才截图，`maxWidth` 用 1000 左右（或 `region` 只截要看的区域）。同批动作尽量用 `sequence` 一次发完，少来回。
 - **前台归还**：所有动作结束都会把前台还给「操作前用户正在用的窗口」，并有 4.2 秒延迟守卫兜晚到的抢前台；细节见 `references/actions.md` 的「前台归还」。
 - `USER_ACTIVE`：检测到用户真实键鼠输入约 10s 内不要用 systemInput 硬抢，等用户停手。

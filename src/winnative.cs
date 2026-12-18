@@ -451,6 +451,54 @@ class WinNative
         catch (Exception ex) { return "{\"ok\":false,\"code\":\"mouse_inject_unavailable\",\"error\":" + Q(ex.Message) + "}"; }
     }
 
+    // Read the main document text through UI Automation (TextPattern) - no keyboard,
+    // no selection, no clipboard. Sends nothing to any foreground window.
+    static string HandleDocText(string[] a)
+    {
+        try
+        {
+            IntPtr h = Hwnd(a[0]);
+            int max = 200000;
+            if (a.Length > 1) int.TryParse(a[1], out max);
+            if (max <= 0) max = 200000;
+            string best = null;
+            string bestType = "";
+            for (int attempt = 0; attempt < 2 && best == null; attempt++)
+            {
+                AutomationElement root = AutomationElement.FromHandle(h);
+                if (root == null) return "{\"ok\":false,\"code\":\"window_unavailable\",\"error\":\"no automation element for hwnd\"}";
+                List<AutomationElement> cands = new List<AutomationElement>();
+                try
+                {
+                    AutomationElementCollection docs = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+                    foreach (AutomationElement e in docs) cands.Add(e);
+                }
+                catch { }
+                if (cands.Count == 0) cands.Add(root);
+                foreach (AutomationElement el in cands)
+                {
+                    try
+                    {
+                        object p;
+                        if (!el.TryGetCurrentPattern(TextPattern.Pattern, out p)) continue;
+                        TextPattern tp = (TextPattern)p;
+                        string t = tp.DocumentRange.GetText(max);
+                        if (t != null && (best == null || t.Length > best.Length))
+                        {
+                            best = t;
+                            try { bestType = el.Current.ControlType.ProgrammaticName ?? ""; } catch { bestType = ""; }
+                        }
+                    }
+                    catch { }
+                }
+                if (best == null) Thread.Sleep(350);
+            }
+            if (best == null) return "{\"ok\":false,\"code\":\"no_text\",\"error\":\"no TextPattern document in this window\"}";
+            return "{\"ok\":true,\"source\":\"uia\",\"controlType\":" + Q(bestType) + ",\"length\":" + best.Length + ",\"text\":" + Q(best) + "}";
+        }
+        catch (Exception ex) { return "{\"ok\":false,\"code\":\"action_failed\",\"error\":" + Q(ex.Message) + "}"; }
+    }
+
     [STAThread]
     static void Main(string[] args)
     {
@@ -472,6 +520,7 @@ class WinNative
                 case "get": Console.WriteLine(HandleGet(rest)); break;
                 case "waitel": Console.WriteLine(HandleWaitElement(rest)); break;
                 case "mouse": Console.WriteLine(HandleMouse(rest)); break;
+                case "doctext": Console.WriteLine(HandleDocText(rest)); break;
                 case "idle":
                     {
                         LASTINPUTINFO li = new LASTINPUTINFO(); li.cbSize = (uint)Marshal.SizeOf(li);

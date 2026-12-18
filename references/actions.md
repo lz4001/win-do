@@ -21,7 +21,7 @@
 | `focus` | `hwnd elementName` 或 `label+snapId` | UIA SetFocus；重名 `ambiguous_target`，找不到 `unreachable` |
 | `wait` | `condition: element|window|idle`；`elementName? state? titleContains? idleMs? timeoutMs?` | 100ms 轮询，timeoutMs 默认 3000 上限 30000；失败返回 `{ok:false,code:"timeout",...}`（结果不是异常） |
 | `clipboard` | `op: read|write|clear`；`format? text|image`；`text?` `shotId?` | 静默读写剪贴板；文本上限 64KB；图片写需 `shotId`；审计只记长度 |
-| `pageText` | `hwnd maxLength?` | 当前页面正文文本（Ctrl+A→Ctrl+C→读剪贴板→还原剪贴板并取消选区→归还前台）；走文字不走截图，比截图+视觉快、省 token；`maxLength` 默认 16000 |
+| `pageText` | `hwnd maxLength?` | 当前页面正文文本（UI Automation TextPattern 直接读，`winnative doctext`）：不发按键、不碰剪贴板、不产生选区、不动前台；走文字不走截图，快且省 token；读不到返回 `no_text`（改用 screenshot），绝不退回 Ctrl+A；`maxLength` 默认 16000 |
 | `window` | `op: min|rest|max|move|resize|topmost|get`；`x? y? width? height? topmost?` | Win32 窗口后台控制（不激活）；返回 bounds/visible/minimized/maximized/topmost |
 | `mouse` | `direction: down|up` `mouseButton: left|right|middle` `takeover:true` | 仅 L1：需 `policy=full` + `takeoverAllowed` + `mouseInjectAllowed` + 显式 `takeover:true` |
 | `handoff` | `op: hold|release|status`；`ttlMs? owner?` | 会话租约（1000–3600000ms，默认 600000）；`status` 返回剩余时长 |
