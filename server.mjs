@@ -1,0 +1,1891 @@
+// win-do DSH-native bridge
+// 直接驱动 DSH 的 dsh-cua-windows.exe（原生窗口级 CUA）与 dsh-cua-animator.exe（D3D12 边框/虚拟指针）。
+// 两个 exe 均为独立拷贝，运行时不读写 DSH 安装目录，也不连接 DSH 的 helper 实例。
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.WIN_DO_PORT || 47823);
+const HOST = '127.0.0.1';
+const IDLE_MS = 600000;
+const PREVIEW_IDLE_MS = 60000;
+const OWNER = 'doubao';
+
+const CUA_DIR = path.join(HERE, 'dsh', 'cua-windows');
+const CUA_EXE = path.join(CUA_DIR, 'dsh-cua-windows.exe');
+const ANIM_DIR = path.join(HERE, 'dsh', 'animator');
+const ANIM_EXE = path.join(ANIM_DIR, 'dsh-cua-animator.exe');
+const PREVIEW_PS1 = path.join(HERE, 'preview.ps1');
+const WINENUM_EXE = path.join(HERE, 'bin', 'winenum.exe');
+const WINNATIVE_EXE = path.join(HERE, 'bin', 'winnative.exe');
+const CURSOR_EXE = path.join(HERE, 'bin', 'virtual-cursor.exe');
+const execFileAsync = promisify(execFile);
+const STATE_DIR = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'win-do');
+const SHOT_DIR = path.join(STATE_DIR, 'shots');
+const AUDIT_FILE = path.join(STATE_DIR, 'audit.jsonl');
+const POLICY_FILE = path.join(STATE_DIR, 'policy.json');
+const PID_FILE = path.join(os.tmpdir(), 'windo_dsh.pid');
+const LOG_FILE = path.join(os.tmpdir(), 'win-do.log');
+
+fs.mkdirSync(SHOT_DIR, { recursive: true });
+try { fs.writeFileSync(LOG_FILE, ''); } catch {}
+
+function log(...args) {
+  const line = `${new Date().toISOString()} ${args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ')}\n`;
+  try { fs.appendFileSync(LOG_FILE, line); } catch {}
+  try { process.stderr.write(line); } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// DSH CUA Windows helper client (JSONL over its private named pipe)
+// ---------------------------------------------------------------------------
+class CuaHelper {
+  constructor() {
+    this.child = null;
+    this.sock = null;
+    this.pending = null;
+    this.buf = '';
+    this.readyWait = null;
+    this.connecting = null;
+    this.connected = false;
+    this.closing = false;
+    this.errTail = '';
+  }
+
+  isReady() { return this.connected && !!this.sock && !this.sock.destroyed; }
+
+  async ensure() {
+    if (this.isReady()) return;
+    if (this.connecting) return this.connecting;
+    this.connecting = this.start().catch(err => {
+      this.connecting = null;
+      throw err;
+    });
+    return this.connecting;
+  }
+
+  async start() {
+    this.closing = false;
+    this.buf = '';
+    this.connected = false;
+    if (!fs.existsSync(CUA_EXE)) throw new Error('缺少本地 dsh-cua-windows.exe，请重新复制 DSH 原生组件');
+    const runtimeKey = crypto.createHash('sha256').update(fs.readFileSync(CUA_EXE)).digest('hex');
+    const instanceId = crypto.randomBytes(16).toString('hex');
+    const args = [
+      '--serve', '--instance-id', instanceId, '--runtime-key', runtimeKey,
+      '--connect-timeout-ms', '30000', '--grace-ms', '5000', '--host-pid', String(process.pid),
+    ];
+    const child = spawn(CUA_EXE, args, {
+      cwd: CUA_DIR,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    this.child = child;
+    this.errTail = '';
+    child.stderr.on('data', d => {
+      this.errTail = (this.errTail + d.toString('utf8')).slice(-4096);
+      log('[cua-helper stderr]', d.toString('utf8').trim().slice(0, 300));
+    });
+
+    // First readiness frame on stdout.
+    const first = await new Promise((resolve, reject) => {
+      let out = '';
+      const timer = setTimeout(() => reject(new Error('dsh-cua-windows helper 启动超时')), 30000);
+      const onData = d => {
+        out += d.toString('utf8');
+        const nl = out.indexOf('\n');
+        if (nl >= 0) {
+          clearTimeout(timer);
+          child.stdout.off('data', onData);
+          try { resolve(JSON.parse(out.slice(0, nl))); } catch (e) { reject(e); }
+        }
+      };
+      child.stdout.on('data', onData);
+      child.once('exit', (code, sig) => {
+        clearTimeout(timer);
+        reject(new Error(`dsh-cua-windows helper 提前退出 (${code}, ${sig}): ${this.errTail.slice(-300)}`));
+      });
+      child.once('error', err => { clearTimeout(timer); reject(err); });
+    });
+    if (!first || first.type !== 'ready' || !first.endpoint) {
+      throw new Error('dsh-cua-windows helper 握手帧异常');
+    }
+    child.stdout.on('data', d => {
+      const s = d.toString('utf8').trim();
+      if (s) log('[cua-helper stdout]', s.slice(0, 200));
+    });
+    child.on('exit', (code, sig) => {
+      log('[cua-helper exit]', code, sig);
+      try { clearNativeCaches(); } catch {}
+      this.connected = false;
+      this.sock = null;
+      this.child = null;
+      if (this.pending) {
+        const p = this.pending;
+        this.pending = null;
+        p.reject(new Error(`dsh-cua-windows helper 已退出 (${code}, ${sig})`));
+      }
+    });
+
+    const sock = net.connect(first.endpoint);
+    this.sock = sock;
+    sock.on('error', err => log('[cua-helper sock error]', err.message));
+    sock.on('close', () => {
+      this.connected = false;
+      try { clearNativeCaches(); } catch {}
+      if (this.pending) {
+        const p = this.pending;
+        this.pending = null;
+        p.reject(new Error('dsh-cua-windows helper 连接已断开'));
+      }
+    });
+    await new Promise((resolve, reject) => {
+      sock.once('connect', resolve);
+      sock.once('error', reject);
+    });
+
+    this.readyWait = {};
+    this.readyWait.promise = new Promise((resolve, reject) => {
+      this.readyWait.resolve = resolve;
+      this.readyWait.reject = reject;
+    });
+    sock.on('data', d => this.onData(d));
+    sock.write(JSON.stringify({
+      type: 'hello', protocol: 1, runtimeKey: first.runtimeKey,
+      config: {
+        maxRequestBytes: 4 * 1024 * 1024,
+        maxResponseBytes: 64 * 1024 * 1024,
+        axTimeoutMs: 30000,
+        textEventIntervalMs: 0,
+        screenshotTimeoutMs: 30000,
+        timeoutMs: 60000,
+        graceMs: 5000,
+        pollIntervalMs: 25,
+        maxClickHoldMs: 5000,
+        maxDiffNotifications: 50,
+        recentActivityWindowMs: 'off',
+        inputGap: {
+          show: 'off',
+          activate: { quietForMs: 1000, maxWaitMs: 4000, events: 'keyboard' },
+          useSystemInput: { quietForMs: 500, maxWaitMs: 1000, events: 'all' },
+        },
+      },
+    }) + '\n');
+    await Promise.race([
+      this.readyWait.promise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('dsh-cua-windows helper hello 超时')), 15000)),
+    ]);
+    this.readyWait = null;
+    this.connected = true;
+    this.connecting = null;
+    log('[cua-helper ready] pid', first.pid);
+  }
+
+  onData(chunk) {
+    this.buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = this.buf.indexOf('\n')) >= 0) {
+      const line = this.buf.slice(0, nl).trim();
+      this.buf = this.buf.slice(nl + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.type === 'ready') {
+        if (this.readyWait) this.readyWait.resolve(msg);
+        continue;
+      }
+      if (msg.type === 'diagnostic') continue;
+      if (msg.type === 'prepare') {
+        this.handlePrepare(msg);
+        continue;
+      }
+      if (msg.id && this.pending && this.pending.id === msg.id) {
+        const p = this.pending;
+        this.pending = null;
+        clearTimeout(p.timer);
+        if (msg.error) {
+          const e = new Error(typeof msg.error === 'string' ? msg.error : (msg.error.message || JSON.stringify(msg.error)));
+          e.code = msg.error && msg.error.code;
+          p.reject(e);
+        } else {
+          p.resolve(msg.result);
+        }
+      }
+    }
+  }
+
+  handlePrepare(msg) {
+    const p = this.pending;
+    if (!p || p.id !== msg.requestId) return;
+    p.prepareTask = (async () => {
+      if (p.onPrepare) {
+        try { await p.onPrepare(msg); } catch (e) { log('[prepare handler error]', e.message); }
+      }
+      if (msg.wait && this.sock && !this.sock.destroyed) {
+        try { this.sock.write(JSON.stringify({ type: 'dispatch', id: msg.requestId }) + '\n'); } catch (e) { log('[dispatch write error]', e.message); }
+      }
+    })();
+  }
+
+  rpc(method, params = {}, opts = {}) {
+    return new Promise((resolve, reject) => {
+      const id = crypto.randomUUID();
+      const timeoutMs = opts.timeoutMs || 60000;
+      const timer = setTimeout(() => {
+        if (this.pending && this.pending.id === id) {
+          this.pending = null;
+          reject(new Error(`native ${method} 超时 (${timeoutMs}ms)`));
+        }
+      }, timeoutMs);
+      this.pending = { id, resolve, reject, timer, onPrepare: opts.onPrepare };
+      const frame = { id, method, params };
+      if (opts.prepare) frame.prepare = true;
+      try {
+        this.sock.write(JSON.stringify(frame) + '\n');
+      } catch (e) {
+        clearTimeout(timer);
+        this.pending = null;
+        reject(e);
+      }
+    });
+  }
+
+  async call(method, params, opts) {
+    const readOnly = ['listApps', 'getApp', 'listWindows', 'getState', 'screenshot', 'getCapabilities'].includes(method);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await this.ensure();
+      if (!this.isReady()) { await new Promise(r => setTimeout(r, 150)); continue; }
+      try {
+        return await this.rpc(method, params, opts);
+      } catch (e) {
+        if (attempt === 0 && readOnly && /断开|已退出/.test(e.message)) {
+          await new Promise(r => setTimeout(r, 200));
+          continue;
+        }
+        throw e;
+      }
+    }
+    throw new Error('dsh-cua-windows helper 未就绪');
+  }
+
+  async close() {
+    this.closing = true;
+    const sock = this.sock;
+    const child = this.child;
+    this.sock = null;
+    this.child = null;
+    this.connected = false;
+    if (sock && !sock.destroyed) {
+      try { sock.write('{"type":"close"}\n'); } catch {}
+      await new Promise(r => setTimeout(r, 400));
+      try { sock.destroy(); } catch {}
+    }
+    if (child) {
+      try { child.stdin.end(); } catch {}
+      await new Promise(r => setTimeout(r, 300));
+      try { child.kill(); } catch {}
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DSH CUA animator client (JSONL over stdio)
+// ---------------------------------------------------------------------------
+class CuaAnimator {
+  constructor() {
+    this.proc = null;
+    this.buf = '';
+    this.seq = 0;
+    this.pending = new Map();
+    this.errTail = '';
+    this.lastErrorLog = 0;
+    this.lastFocus = '';
+  }
+
+  isRunning() { return !!this.proc && !this.proc.killed; }
+
+  ensure() {
+    if (this.proc) return;
+    if (!fs.existsSync(ANIM_EXE)) { log('[animator] exe missing'); return; }
+    this.buf = '';
+    const proc = spawn(ANIM_EXE, [], { cwd: ANIM_DIR, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    this.proc = proc;
+    proc.stdin.on('error', () => {});
+    proc.stderr.on('data', d => {
+      const s = d.toString('utf8');
+      this.errTail = (this.errTail + s).slice(-2048);
+      const now = Date.now();
+      if (now - this.lastErrorLog > 2000) {
+        this.lastErrorLog = now;
+        log('[animator stderr]', s.trim().slice(0, 300));
+      }
+    });
+    proc.stdout.on('data', d => {
+      this.buf += d.toString('utf8');
+      let nl;
+      while ((nl = this.buf.indexOf('\n')) >= 0) {
+        const line = this.buf.slice(0, nl).trim();
+        this.buf = this.buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id && this.pending.has(msg.id)) {
+          const p = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          clearTimeout(p.timer);
+          if (msg.error) { log('[animator error]', String(msg.error).slice(0, 300)); p.reject(new Error(String(msg.error))); } else p.resolve(msg);
+        }
+      }
+    });
+    proc.on('exit', (code, sig) => {
+      log('[animator exit]', code, sig);
+      if (this.proc === proc) this.proc = null;
+      for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error('animator exited')); }
+      this.pending.clear();
+    });
+  }
+
+  request(method, fields, timeoutMs = 12000) {
+    this.ensure();
+    if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) return Promise.resolve();
+    const id = ++this.seq;
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        resolve();
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject: () => resolve(), timer });
+      try {
+        this.proc.stdin.write(JSON.stringify({ id, method, ...fields }) + '\n');
+      } catch {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        resolve();
+      }
+    });
+  }
+
+  // Pointer coordinates are physical pixels relative to the target window.
+  point(windowId, pointer, timeoutMs = 6000) {
+    if (!pointer || typeof pointer.x !== 'number' || typeof pointer.y !== 'number') return Promise.resolve();
+    if (!Number.isFinite(pointer.x) || !Number.isFinite(pointer.y)) return Promise.resolve();
+    let gesture = pointer.gesture;
+    if (!gesture || typeof gesture !== 'object') gesture = { kind: 'move' };
+    const payload = { x: pointer.x, y: pointer.y, gesture };
+    return this.request('point', {
+      owner: OWNER, window: String(windowId), pointer: payload, timeoutMs,
+    }, 2 * timeoutMs + 2000);
+  }
+
+  settle(windowId) {
+    if (!windowId) return Promise.resolve();
+    return this.request('settle', { owner: OWNER, window: String(windowId) }, 3000);
+  }
+
+  // Only ONE window may be highlighted at a time. When the target window
+  // changes, clear the previous border first, then settle the new one.
+  focus(windowId) {
+    if (!windowId) return Promise.resolve();
+    const w = String(windowId);
+    if (this.lastFocus && this.lastFocus !== w) {
+      this.lastFocus = w;
+      return this.request('clear', { owner: OWNER }, 2000)
+        .then(() => this.request('settle', { owner: OWNER, window: w }, 3000));
+    }
+    this.lastFocus = w;
+    return this.request('settle', { owner: OWNER, window: w }, 3000);
+  }
+
+  clear() {
+    this.lastFocus = '';
+    return this.request('clear', { owner: OWNER }, 2000);
+  }
+
+  async close() {
+    const proc = this.proc;
+    this.proc = null;
+    if (!proc) return;
+    try { await this.clear(); } catch {}
+    try { proc.stdin.end(); } catch {}
+    await new Promise(r => setTimeout(r, 250));
+    try { proc.kill(); } catch {}
+    for (const p of this.pending.values()) { clearTimeout(p.timer); p.resolve(); }
+    this.pending.clear();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Virtual cursor overlay (JSONL over stdio; persists across target window switches)
+// Draws the moving pointer / glow / ripples in a click-through layered window so
+// DSH animator only handles the cobalt window border. Coordinates: physical px.
+// ---------------------------------------------------------------------------
+class VirtualCursor {
+  constructor() {
+    this.proc = null;
+    this.buf = '';
+    this.seq = 0;
+    this.pending = new Map();
+    this.errTail = '';
+    this.lastErrorLog = 0;
+    this.lastMoveMs = 0;
+  }
+
+  isRunning() { return !!this.proc && !this.proc.killed; }
+
+  // Start the helper early so the first pointer action doesn't pay its cold-start latency.
+  warm() { if (!this.isRunning()) { try { this.ensure(); } catch {} } }
+
+  ensure() {
+    if (this.proc) return;
+    if (!fs.existsSync(CURSOR_EXE)) { log('[cursor] exe missing'); return; }
+    this.buf = '';
+    const proc = spawn(CURSOR_EXE, [], { cwd: HERE, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    this.proc = proc;
+    proc.stdin.on('error', () => {});
+    proc.stderr.on('data', d => {
+      const s = d.toString('utf8');
+      this.errTail = (this.errTail + s).slice(-1024);
+      const now = Date.now();
+      if (s.trim() && now - this.lastErrorLog > 2000) {
+        this.lastErrorLog = now;
+        log('[cursor stderr]', s.trim().slice(0, 240));
+      }
+    });
+    proc.stdout.on('data', d => {
+      this.buf += d.toString('utf8');
+      let nl;
+      while ((nl = this.buf.indexOf('\n')) >= 0) {
+        const line = this.buf.slice(0, nl).trim();
+        this.buf = this.buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id && this.pending.has(msg.id)) {
+          const p = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          clearTimeout(p.timer);
+          if (typeof msg.ms === 'number') this.lastMoveMs = msg.ms;
+          p.resolve(msg);
+        }
+      }
+    });
+    proc.on('exit', (code, sig) => {
+      if (this.proc === proc) this.proc = null;
+      for (const p of this.pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false }); }
+      this.pending.clear();
+    });
+    proc.on('error', (e) => {
+      log('[cursor spawn error]', e.message || String(e));
+      if (this.proc === proc) this.proc = null;
+      for (const p of this.pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false }); }
+      this.pending.clear();
+    });
+  }
+
+  request(fields, timeoutMs = 4000) {
+    this.ensure();
+    if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) return Promise.resolve({ ok: false });
+    const id = ++this.seq;
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        resolve({ ok: false, timeout: true });
+      }, timeoutMs);
+      this.pending.set(id, { resolve, timer });
+      try {
+        this.proc.stdin.write(JSON.stringify({ id, ...fields }) + '\n');
+      } catch {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        resolve({ ok: false });
+      }
+    });
+  }
+
+  // pointer coordinates are window-relative physical px -> convert to screen px
+  point(row, pointer, timeoutMs = 6000) {
+    if (!pointer || typeof pointer.x !== 'number' || typeof pointer.y !== 'number') return Promise.resolve({ ok: false });
+    if (!Number.isFinite(pointer.x) || !Number.isFinite(pointer.y)) return Promise.resolve({ ok: false });
+    const b = row && row.bounds ? row.bounds : { x: 0, y: 0 };
+    const bx = Number(b.x) || 0, by = Number(b.y) || 0;
+    const sx = Math.round(bx + pointer.x), sy = Math.round(by + pointer.y);
+    const g = pointer.gesture && typeof pointer.gesture === 'object' ? pointer.gesture : { kind: 'move' };
+    let kind = String(g.kind || 'move').toLowerCase();
+    if (kind.includes('drag')) kind = 'drag';
+    else if (kind === 'click' || kind === 'dblclick' || kind === 'doubleclick') kind = 'click';
+    else kind = 'move';
+    const fields = { op: 'point', x: sx, y: sy, gesture: kind };
+    if (kind === 'click') {
+      fields.count = Math.max(1, Math.min(9, Number(g.count) || 1));
+      fields.holdMs = Math.max(0, Number(g.holdMs) || 0);
+    } else if (kind === 'drag') {
+      const tx = Number(g.toX), ty = Number(g.toY);
+      if (!Number.isFinite(tx) || !Number.isFinite(ty)) { kind = 'move'; fields.gesture = 'move'; }
+      else {
+        fields.toX = Math.round(bx + tx);
+        fields.toY = Math.round(by + ty);
+        fields.durationMs = Math.max(80, Math.min(10000, Number(g.durationMs) || 360));
+      }
+    }
+    return this.request(fields, timeoutMs);
+  }
+
+  hide() {
+    if (!this.isRunning()) return Promise.resolve();
+    return this.request({ op: 'hide' }, 1000);
+  }
+
+  async close() {
+    const proc = this.proc;
+    this.proc = null;
+    if (!proc) return;
+    try { proc.stdin.write(JSON.stringify({ op: 'quit' }) + '\n'); } catch {}
+    try { proc.stdin.end(); } catch {}
+    await new Promise(r => setTimeout(r, 120));
+    try { proc.kill(); } catch {}
+    for (const p of this.pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false }); }
+    this.pending.clear();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DSH app-cast-like floating preview (DWM live thumbnail, long edge 360px)
+// ---------------------------------------------------------------------------
+class PreviewManager {
+  constructor() {
+    this.entry = null;
+    this.closedHwnd = null;
+    this.userClosedAll = false;
+    this.seq = 0;
+  }
+
+  activeHwnds() { return this.entry ? [this.entry.hwnd] : []; }
+  previewPids() { return new Set(this.entry?.proc?.pid ? [this.entry.proc.pid] : []); }
+
+  touch(row) {
+    if (process.env.WIN_DO_SANDBOX) return; // isolated desktop: never spawn preview inside the hidden desktop
+    if (!row || !row.isOnScreen) return;
+    const hwnd = String(row.hwnd);
+    if (this.userClosedAll || this.closedHwnd === hwnd) return;
+
+    if (this.entry) {
+      if (this.entry.hwnd !== hwnd) {
+        this.closedHwnd = null;
+        this.entry.hwnd = hwnd;
+        this.entry.lastTouch = Date.now();
+        this.sendTarget(row);
+      } else {
+        const title = (row.title || row.app || 'AI 视角').slice(0, 120);
+        if (title !== this.entry.title) this.sendTarget(row);
+      }
+      this.resetIdle();
+      return;
+    }
+    this.spawn(row);
+  }
+
+  // Soft idle cleanup: the agent loop may be interrupted at any moment without
+  // sending a stop signal. When no request has arrived for a while, close the
+  // preview (attached mode) and clear the highlight overlay.
+  cleanupIdle(now, attachedMs, detachedMs) {
+    const e = this.entry;
+    if (!e) return;
+    let detached = false;
+    try {
+      const st = JSON.parse(fs.readFileSync(e.statusFile, 'utf8'));
+      detached = st.detached === true;
+      if (st.userActive === true || st.minimized === true) { e.lastTouch = now; return; } // user is hovering / minimized to taskbar
+    } catch {}
+    const limit = detached ? detachedMs : attachedMs;
+    if (now - (e.lastTouch || 0) > limit) {
+      log('[preview idle-close]', e.hwnd, detached ? 'detached' : 'attached');
+      this.stopEntry(e);
+    }
+  }
+
+  open(row) {
+    if (!row) return;
+    this.userClosedAll = false;
+    this.closedHwnd = null;
+    if (this.entry && this.entry.hwnd !== String(row.hwnd)) {
+      this.entry.hwnd = String(row.hwnd);
+      this.sendTarget(row);
+      this.resetIdle();
+      return;
+    }
+    this.touch(row);
+  }
+
+  spawn(row) {
+    const hwnd = String(row.hwnd);
+    const token = crypto.randomUUID().slice(0, 8);
+    const cmdFile = path.join(os.tmpdir(), `windo-ai-preview-${token}.cmd.json`);
+    const statusFile = path.join(os.tmpdir(), `windo-ai-preview-${token}.status.json`);
+    const title = (row.title || row.app || 'AI 视角').slice(0, 120);
+    const titleB64 = Buffer.from(title, 'utf8').toString('base64');
+
+    const proc = spawn('powershell.exe', [
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden',
+      '-File', PREVIEW_PS1,
+      '-Hwnd', hwnd,
+      '-TitleB64', titleB64,
+      '-CmdFile', cmdFile,
+      '-StatusFile', statusFile,
+      '-LongEdge', '360',
+    ], { cwd: HERE, windowsHide: true, stdio: 'ignore' });
+
+    const entry = { proc, hwnd, title, timer: null, stopping: false, cmdFile, statusFile, detached: false, lastTouch: Date.now() };
+    this.entry = entry;
+    this.resetIdle();
+
+    proc.on('exit', () => {
+      clearTimeout(entry.timer);
+      this.cleanupFiles(entry);
+      if (this.entry === entry) {
+        this.entry = null;
+        // User clicked the window close button. Do not reopen for this same
+        // target until an explicit preview open or a switch to another window.
+        if (!entry.stopping) this.closedHwnd = hwnd;
+      }
+    });
+    proc.on('error', err => {
+      log('[preview spawn error]', err.message);
+      clearTimeout(entry.timer);
+      this.cleanupFiles(entry);
+      if (this.entry === entry) this.entry = null;
+    });
+
+    log('[preview open]', hwnd, title.slice(0, 40));
+  }
+
+  sendTarget(row) {
+    const e = this.entry;
+    if (!e) return;
+    const title = (row.title || row.app || 'AI 视角').slice(0, 120);
+    e.title = title;
+    const payload = JSON.stringify({
+      seq: ++this.seq,
+      hwnd: String(row.hwnd),
+      title,
+    });
+    try {
+      const tmp = `${e.cmdFile}.tmp`;
+      fs.writeFileSync(tmp, payload, 'utf8');
+      fs.renameSync(tmp, e.cmdFile);
+    } catch (err) {
+      log('[preview target update failed]', err.message);
+    }
+    this.resetIdle();
+  }
+
+  resetIdle() {
+    const e = this.entry;
+    if (!e) return;
+    e.lastTouch = Date.now();
+    clearTimeout(e.timer);
+    const schedule = (delay) => {
+      e.timer = setTimeout(() => {
+        if (this.entry !== e) return;
+        let detached = false;
+        try {
+          const st = JSON.parse(fs.readFileSync(e.statusFile, 'utf8'));
+          detached = st.detached === true;
+          e.detached = detached;
+        } catch {}
+        // Detached mode is an explicit independent floating window; do not
+        // auto-close it merely because the AI has been idle.
+        if (detached) {
+          schedule(PREVIEW_IDLE_MS);
+          return;
+        }
+        this.stopEntry(e);
+      }, delay);
+    };
+    schedule(PREVIEW_IDLE_MS);
+  }
+
+  cleanupFiles(e) {
+    for (const f of [e.cmdFile, e.statusFile]) {
+      try { fs.rmSync(f, { force: true }); } catch {}
+    }
+  }
+
+  stopEntry(e) {
+    if (!e) return;
+    e.stopping = true;
+    clearTimeout(e.timer);
+    try { e.proc.kill(); } catch {}
+    this.cleanupFiles(e);
+    if (this.entry === e) this.entry = null;
+  }
+
+  closeHwnd(hwnd) {
+    const id = String(hwnd);
+    this.closedHwnd = id;
+    if (this.entry && this.entry.hwnd === id) this.stopEntry(this.entry);
+  }
+
+  closeAllForUser() {
+    this.userClosedAll = true;
+    this.closedHwnd = null;
+    if (this.entry) this.stopEntry(this.entry);
+  }
+
+  stopAll() {
+    if (this.entry) this.stopEntry(this.entry);
+    this.closedHwnd = null;
+    this.userClosedAll = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bridge state
+// ---------------------------------------------------------------------------
+const helper = new CuaHelper();
+const animator = new CuaAnimator();
+const cursor = new VirtualCursor();
+const previews = new PreviewManager();
+let sandboxLastHwnd = ''; // last window touched inside isolated desktop (for live preview frame)
+let appCache = new Map(); // appId -> { appHandle, name }
+let hwndToApp = new Map(); // hwnd -> { appHandle, name }
+let appsListCache = null; // { ts, apps }
+let windowCache = { ts: 0, rows: [] };
+let lastActivity = Date.now();
+let idleHandled = false;
+const NO_IDLE = !!process.env.WIN_DO_NO_IDLE; // test mode: keep preview/highlight alive
+const SOFT_IDLE_MS = NO_IDLE ? 24 * 3600 * 1000 : 20000;
+const DETACHED_IDLE_MS = NO_IDLE ? 24 * 3600 * 1000 : 120000;
+
+function clearNativeCaches() {
+  appCache.clear();
+  hwndToApp.clear();
+  appsListCache = null;
+}
+
+// ---- native helper / config / policy / audit / screenshot & snapshot state ----
+const DEFAULT_CONFIG = {
+  policy: 'balanced',            // readonly | quiet | balanced | full
+  takeoverAllowed: false,        // real-cursor / system-input tier (L1)
+  mouseInjectAllowed: false,     // action=mouse down/up
+  keyInjectAllowed: false,
+  appLaunchAllowed: true,
+  appLaunchAllow: [],            // empty = allow all when appLaunchAllowed=true
+  audit: true,
+  previewOnAction: true,
+};
+function getConfig() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(POLICY_FILE, 'utf8'));
+    return Object.assign({}, DEFAULT_CONFIG, raw);
+  } catch { return Object.assign({}, DEFAULT_CONFIG); }
+}
+function fail(code, message) {
+  const e = new Error(message || code);
+  e.code = code;
+  return e;
+}
+async function nativeCall(args, timeout = 8000) {
+  if (!fs.existsSync(WINNATIVE_EXE)) throw fail('unreachable', '缺少 bin/winnative.exe，请先编译 src/winnative.cs');
+  const { stdout } = await execFileAsync(WINNATIVE_EXE, args.map(v => String(v)), {
+    windowsHide: true, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout,
+  });
+  let obj;
+  try { obj = JSON.parse(stdout.trim()); } catch { throw fail('action_failed', 'winnative 输出异常: ' + String(stdout).slice(0, 200)); }
+  return obj;
+}
+function auditEvent(entry) {
+  try {
+    const cfg = getConfig();
+    if (cfg.audit === false) return;
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.appendFileSync(AUDIT_FILE, JSON.stringify(Object.assign({ ts: new Date().toISOString() }, entry)) + '\n');
+  } catch {}
+}
+const snapshotStore = new Map(); // snapId -> { ts, windowId, lines, rawTree }
+const shotStore = new Map();     // shotId -> { ts, path, width, height, scale, windowId, bounds, originX, originY }
+let lease = null;                // { owner, expiresAt, ttlMs } for action=handoff
+function storeLimited(map, key, value, max = 24) {
+  map.set(key, value);
+  while (map.size > max) {
+    const first = map.keys().next().value;
+    const old = map.get(first);
+    map.delete(first);
+    if (map === shotStore && old && old.path) { try { fs.unlinkSync(old.path); } catch {} }
+  }
+}
+function snapshotLines(tree) {
+  return String(tree || '').split(/\r?\n/).filter(l => l.trim().length > 0);
+}
+function extractSnapshotMeta(line) {
+  const m = /^(\s*)-\s*\[([^\]]+)\]\s*([^\s"]+)?\s*(.*)$/.exec(line);
+  const indent = m ? m[1].length : 0;
+  const rawId = m ? m[2] : '';
+  const controlType = m && m[3] ? m[3] : '';
+  let name = '';
+  const nq = /"((?:[^"\\]|\\.)*)"/.exec(line);
+  if (nq) name = nq[1].replace(/\\"/g, '"');
+  let automationId = '';
+  const am = /automationId="((?:[^"\\]|\\.)*)"/.exec(line);
+  if (am) automationId = am[1].replace(/\\"/g, '"');
+  return { indent, rawId, controlType, name, automationId };
+}
+function elementQueryFromSnapshot(snapshotId, label) {
+  const snap = snapshotStore.get(String(snapshotId || ''));
+  if (!snap) throw fail('stale_snapshot', 'snapId/snapshotId is unknown or expired; take a fresh snapshot');
+  const line = snap.lines[Number(label)];
+  if (!line) throw fail('invalid_argument', 'label out of range for this snapshot');
+  const m = extractSnapshotMeta(line);
+  const q = m.name || m.automationId;
+  if (!q) throw fail('invalid_argument', 'element at label has no Name or AutomationId');
+  return q;
+}
+
+function linesDiff(prevLines, curLines) {
+  const keyOf = (l) => { const m = /^(\s*)-\s*\[([^\]]+)\]/.exec(l); return m ? m[2] : ''; };
+  const prevBy = new Map(prevLines.map(l => [keyOf(l), l]));
+  const curBy = new Map(curLines.map(l => [keyOf(l), l]));
+  const added = [], removed = [], changed = [];
+  for (const [k, l] of curBy) {
+    if (!k) continue;
+    if (!prevBy.has(k)) added.push(l.trim());
+    else if (prevBy.get(k) !== l) changed.push({ before: prevBy.get(k).trim(), after: l.trim() });
+  }
+  for (const [k, l] of prevBy) if (k && !curBy.has(k)) removed.push(l.trim());
+  return { added, removed, changed };
+}
+
+function normalizeHwnd(v) {
+  if (v === undefined || v === null || v === '') return '';
+  if (typeof v === 'number') return String(Math.trunc(v));
+  const s = String(v).trim();
+  if (/^0x[0-9a-f]+$/i.test(s)) return String(parseInt(s, 16));
+  return s;
+}
+
+async function enumerateWindows(force = false) {
+  if (!force && Date.now() - windowCache.ts < 2000 && windowCache.rows.length) return windowCache.rows;
+  if (!fs.existsSync(WINENUM_EXE)) throw new Error('缺少 bin/winenum.exe');
+  const { stdout } = await execFileAsync(WINENUM_EXE, [], { windowsHide: true, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 5000 });
+  let rows = [];
+  try { rows = JSON.parse(stdout); } catch { rows = []; }
+  const pp = previews.previewPids();
+  rows = rows.filter(r => !pp.has(r.pid));
+  rows = rows.map(r => Object.assign({}, r, { windowId: String(r.hwnd) }));
+  rows.sort((a, b) => Number(b.isOnScreen) - Number(a.isOnScreen) || Number(b.foreground) - Number(a.foreground));
+  windowCache = { ts: Date.now(), rows };
+  return rows;
+}
+
+async function findWindow(hwnd, force = false) {
+  const key = normalizeHwnd(hwnd);
+  if (!key) throw new Error('缺少 hwnd');
+  cursor.warm();
+  let rows = (force || Date.now() - windowCache.ts >= 2000) ? await enumerateWindows(true) : windowCache.rows;
+  let hit = rows.find(r => r.hwnd === key);
+  if (!hit) { rows = await enumerateWindows(true); hit = rows.find(r => r.hwnd === key); }
+  if (!hit) throw new Error(`未找到窗口 hwnd=${key}（窗口可能已关闭或不可见，先调用 windows 刷新）`);
+  return hit;
+}
+
+async function getAppsList(force = false) {
+  if (!force && appsListCache && Date.now() - appsListCache.ts < 5000) return appsListCache.apps;
+  const apps = await helper.call('listApps', {});
+  appsListCache = { ts: Date.now(), apps };
+  return apps;
+}
+
+async function getAppForRow(row) {
+  const hwnd = String(row.hwnd);
+  if (hwndToApp.has(hwnd)) {
+    const cached = hwndToApp.get(hwnd);
+    row.appHandle = cached.appHandle;
+    if (cached.name) row.app = cached.name;
+    return cached.appHandle;
+  }
+  const apps = await getAppsList();
+  const pname = String(row.app || '').toLowerCase();
+  const pexe = String(row.exe || '').toLowerCase();
+  const candidates = apps.slice().sort((a, b) => {
+    const score = x => {
+      const id = String(x.id || '').toLowerCase();
+      const name = String(x.name || '').toLowerCase();
+      if (pexe && (id === pexe || (pname && id.includes(pname)))) return 0;
+      if (pname && (name === pname || id.includes(pname) || name.includes(pname))) return 0;
+      return 1;
+    };
+    return score(a) - score(b);
+  });
+  let lastErr = null;
+  for (const a of candidates) {
+    let app = appCache.get(a.id);
+    try {
+      if (!app) {
+        const got = await helper.call('getApp', { selector: a.id });
+        app = { appHandle: got.appHandle, name: got.name || a.name };
+      }
+      const wins = await helper.call('listWindows', { appHandle: app.appHandle });
+      if (wins.some(w => String(w.windowId) === hwnd)) {
+        appCache.set(a.id, app);
+        hwndToApp.set(hwnd, app);
+        row.appHandle = app.appHandle;
+        if (app.name) row.app = app.name;
+        return app.appHandle;
+      }
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error(`未找到窗口 hwnd=${hwnd} 所属的应用`);
+}
+
+// ---- foreground save/restore for system-input actions ----------------------
+// Some actions (typing, pasting, keys, scroll, system-flag clicks) briefly
+// bring the target window to the foreground. We snapshot whichever window the
+// user was working in right before dispatching, and put it back on top the
+// moment the action finishes, so the focus flash is imperceptible.
+// Persistent winenum --serve child: fg/restore round-trips take ~1ms, so the
+// brief foreground flash of a system-input action is closed immediately.
+let winenumPipe = null;
+const winenumQueue = [];
+function ensureWinEnumPipe() {
+  if (winenumPipe && winenumPipe.exitCode === null && !winenumPipe.killed) return winenumPipe;
+  const proc = spawn(WINENUM_EXE, ['--serve'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+  let buf = '';
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk) => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).replace(/\r$/, '');
+      buf = buf.slice(idx + 1);
+      const p = winenumQueue.shift();
+      if (p) p.resolve(line);
+    }
+  });
+  proc.on('exit', () => {
+    if (winenumPipe === proc) winenumPipe = null;
+    while (winenumQueue.length) { const p = winenumQueue.shift(); p.reject(new Error('winenum pipe exited')); }
+  });
+  proc.on('error', () => { if (winenumPipe === proc) winenumPipe = null; });
+  winenumPipe = proc;
+  return proc;
+}
+function winenumReq(cmd) {
+  return new Promise((resolve, reject) => {
+    try {
+      const proc = ensureWinEnumPipe();
+      const timer = setTimeout(() => reject(new Error('winenum pipe timeout')), 800);
+      winenumQueue.push({
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      proc.stdin.write(cmd + '\n');
+    } catch (e) { reject(e); }
+  });
+}
+async function getForegroundHwnd() {
+  try {
+    const v = String(await winenumReq('fg')).trim();
+    return v && v !== '0' ? v : '';
+  } catch { return ''; }
+}
+async function restoreForeground(hwnd) {
+  try { await winenumReq('restore ' + String(hwnd)); } catch {}
+}
+async function rootOf(hwnd) {
+  try {
+    const v = String(await winenumReq('root ' + String(hwnd))).trim();
+    return v && v !== '0' ? v : '';
+  } catch { return ''; }
+}
+// Put the user's previous window back ONLY when the foreground is still sitting
+// on the window we were operating (its root/owner). If the user has meanwhile
+// switched to some other window, leave their choice alone.
+async function restoreOnlyIfOurs(row, prevFg) {
+  if (!prevFg) return;
+  try {
+    const cur = await getForegroundHwnd();
+    if (!cur || cur === prevFg) return;
+    const tgtRoot = await rootOf(row.windowId);
+    const curRoot = await rootOf(cur);
+    if (tgtRoot && curRoot && tgtRoot === curRoot) await restoreForeground(prevFg);
+  } catch {}
+}
+function isSystemTouch(method, args) {
+  if (args && args.useSystemInput === true) return true;
+  return method === 'scroll' || method === 'typeText' || method === 'paste' || method === 'pressKey' || method === 'sendKeyEvent' || method === 'setValue' || method === 'invoke' || method === 'click' || method === 'drag';
+}
+
+function resolvePointerSpace(row, args) {
+  const space = String(args.space || '').toLowerCase();
+  if (!space) return args;
+  const out = Object.assign({}, args);
+  if (space === 'image') {
+    const shot = shotStore.get(String(args.shotId || ''));
+    if (!shot) throw fail('stale_screenshot', 'unknown or expired shotId; take a fresh screenshot');
+    if (shot.windowId && String(row.windowId) !== String(shot.windowId)) throw fail('stale_screenshot', 'shotId belongs to another window');
+    const map = (v, origin) => Math.round(Number(v) / (shot.scale || 1) + origin);
+    if (typeof args.x === 'number') out.x = map(args.x, shot.originX || 0);
+    if (typeof args.y === 'number') out.y = map(args.y, shot.originY || 0);
+    if (typeof args.fromX === 'number') out.fromX = map(args.fromX, shot.originX || 0);
+    if (typeof args.fromY === 'number') out.fromY = map(args.fromY, shot.originY || 0);
+    if (typeof args.toX === 'number') out.toX = map(args.toX, shot.originX || 0);
+    if (typeof args.toY === 'number') out.toY = map(args.toY, shot.originY || 0);
+    out._shotMapped = true;
+    return out;
+  }
+  if (space === 'screen' && row.bounds) {
+    const ox = row.bounds.x || 0, oy = row.bounds.y || 0;
+    for (const k of ['x', 'fromX', 'toX']) if (typeof args[k] === 'number') out[k] = Math.round(args[k] - ox);
+    for (const k of ['y', 'fromY', 'toY']) if (typeof args[k] === 'number') out[k] = Math.round(args[k] - oy);
+    return out;
+  }
+  return args;
+}
+
+function buildWindowActionParams(row, args) {
+  const p = { appHandle: row.appHandle, windowId: row.windowId };
+  const copy = ['relative', 'useSystemInput', 'mouseButton', 'modifiers', 'clickCount', 'holdMs', 'snapshotId', 'elementId', 'x', 'y', 'fromX', 'fromY', 'toX', 'toY', 'deltaLinesX', 'deltaLinesY', 'value', 'text', 'format', 'key', 'direction', 'steps', 'durationMs'];
+  for (const k of copy) if (args[k] !== undefined) p[k] = args[k];
+  return p;
+}
+
+function fallbackPointer(method, args) {
+  if (method === 'click') {
+    if (typeof args.x === 'number' && typeof args.y === 'number') {
+      return { x: args.x, y: args.y, gesture: { kind: 'click', count: args.clickCount || 1, holdMs: args.holdMs || 0 } };
+    }
+    return null;
+  }
+  if (method === 'mouseMove') {
+    if (typeof args.x === 'number' && typeof args.y === 'number') {
+      return { x: args.x, y: args.y, gesture: { kind: 'move' } };
+    }
+    return null;
+  }
+  if (method === 'drag') {
+    if (typeof args.fromX === 'number' && typeof args.fromY === 'number' && typeof args.toX === 'number' && typeof args.toY === 'number') {
+      return {
+        x: args.fromX, y: args.fromY,
+        gesture: { kind: 'drag', toX: args.toX, toY: args.toY, durationMs: args.durationMs || 360 },
+      };
+    }
+    return null;
+  }
+  if (method === 'scroll') {
+    if (typeof args.x === 'number' && typeof args.y === 'number') return { x: args.x, y: args.y, gesture: { kind: 'move' } };
+    return null;
+  }
+  return null;
+}
+
+async function windowCall(row, method, params, args = {}, pointerMethod = false) {
+  await getAppForRow(row);
+  if (params.appHandle === undefined) params.appHandle = row.appHandle;
+  const fallback = pointerMethod ? fallbackPointer(method, args) : null;
+  if (row.isOnScreen) previews.touch(row);
+  // Light the target border BEFORE the action is dispatched, so the window is
+  // already highlighted while it is being operated on (DSH lights on settle,
+  // we do both pre and post settle to keep the outline attached to new bounds).
+  animator.focus(row.windowId).catch(() => {});
+  const sysTouch = isSystemTouch(method, args);
+  let prevFg = '';
+  if (sysTouch) prevFg = await getForegroundHwnd();
+  let result;
+  try {
+    result = await helper.call(method, params, {
+      prepare: !!pointerMethod,
+      onPrepare: pointerMethod ? async (frame) => {
+        let ptr = frame && frame.pointer ? frame.pointer : null;
+        if (!ptr) ptr = fallback;
+        if (ptr) await cursor.point(row, ptr, 6000);
+      } : undefined,
+    });
+  } catch (e) {
+    if (sysTouch && prevFg) await restoreOnlyIfOurs(row, prevFg);
+    // DSH lights the border once an operation settles, even on failure.
+    animator.focus(row.windowId).catch(() => {});
+    throw e;
+  }
+  if (sysTouch && prevFg) await restoreOnlyIfOurs(row, prevFg);
+  animator.focus(row.windowId).catch(() => {});
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Action handlers
+// ---------------------------------------------------------------------------
+async function handleActionInner(args) {
+  const action = String(args.action || '').trim();
+  const isSequence = action === 'sequence';
+  const batch = Array.isArray(args.actions) ? args.actions : (isSequence && Array.isArray(args.steps) ? args.steps : null);
+  if (batch) {
+    const results = [];
+    const completed = [];
+    let refusedAt = -1;
+    for (let i = 0; i < batch.length; i++) {
+      const raw = batch[i];
+      if (!raw || typeof raw !== 'object') {
+        results.push({ ok: false, code: 'invalid_argument', error: 'bad action item' });
+        refusedAt = i;
+        if (!args.continueOnError) break;
+        continue;
+      }
+      const sub = Object.assign({}, raw);
+      if (sub.hwnd === undefined && sub.windowId === undefined && args.hwnd !== undefined) sub.hwnd = args.hwnd;
+      if (sub.windowId === undefined && args.windowId !== undefined) sub.windowId = args.windowId;
+      if (sub.timeoutMs === undefined && args.timeoutMs !== undefined) sub.timeoutMs = args.timeoutMs;
+      try {
+        const r = await handleAction(sub);
+        results.push(r);
+        if (r && r.ok === false) {
+          refusedAt = i;
+          if (!args.continueOnError) break;
+        } else {
+          completed.push({ index: i, action: String(sub.action || '') });
+        }
+      } catch (e) {
+        const r = { ok: false, code: e.code || undefined, error: String((e && e.message) || e) };
+        results.push(r);
+        refusedAt = i;
+        if (!args.continueOnError) break;
+      }
+    }
+    const out = { ok: refusedAt < 0, count: results.length, results };
+    if (isSequence) { out.completed = completed; out.refusedAt = refusedAt >= 0 ? refusedAt : undefined; }
+    return out;
+  }
+  if (!action) throw new Error('缺少 action');
+  if (args.hwnd) sandboxLastHwnd = String(args.hwnd);
+  const rowCache = async () => {
+    const row = await findWindow(args.hwnd || args.windowId);
+    await getAppForRow(row);
+    return row;
+  };
+
+  switch (action) {
+    case 'apps': {
+      const apps = await helper.call('listApps', {});
+      return { ok: true, apps };
+    }
+    case 'windows': {
+      const rows = await enumerateWindows(true);
+      let out = rows.map(r => ({
+        hwnd: r.hwnd, windowId: r.hwnd, app: r.app, appId: r.exe || r.app,
+        title: r.title, pid: r.pid, exe: r.exe,
+        bounds: r.bounds, isOnScreen: r.isOnScreen !== false,
+        minimized: !!r.minimized, foreground: !!r.foreground,
+      }));
+      if (args.visibleOnly) out = out.filter(r => r.isOnScreen);
+      if (args.app) {
+        const q = String(args.app).toLowerCase();
+        out = out.filter(r => (r.app || '').toLowerCase().includes(q) || (r.exe || '').toLowerCase().includes(q));
+      }
+      if (args.title) {
+        const q = String(args.title).toLowerCase();
+        out = out.filter(r => (r.title || '').toLowerCase().includes(q));
+      }
+      return { ok: true, count: out.length, windows: out };
+    }
+    case 'snapshot': {
+      const row = await rowCache();
+      const p = { appHandle: row.appHandle, windowId: row.windowId, maxElements: args.maxElements || 2000, maxDepth: args.maxDepth || 25 };
+      for (const k of ['details', 'showDiff', 'includeMenus']) if (args[k] !== undefined) p[k] = args[k];
+      const res = await windowCall(row, 'getState', p);
+      const rawTree = String(res.tree || '');
+      const allLines = snapshotLines(rawTree);
+      let lines = allLines.map((raw, i) => {
+        const m = extractSnapshotMeta(raw);
+        return { raw, i, indent: m.indent, rawId: m.rawId, controlType: m.controlType, name: m.name, automationId: m.automationId };
+      });
+      if (args.root !== undefined && Number(args.root) > 0) {
+        const rootIdx = lines.findIndex(l => l.i === Number(args.root));
+        if (rootIdx >= 0) {
+          const baseIndent = lines[rootIdx].indent;
+          const maxDepth = Number(args.depth) > 0 ? Number(args.depth) : 0;
+          const kept = [];
+          for (let i = rootIdx; i < lines.length; i++) {
+            if (i > rootIdx && lines[i].indent <= baseIndent) break;
+            if (maxDepth > 0 && (lines[i].indent - baseIndent) > maxDepth * 2) continue;
+            kept.push(lines[i]);
+          }
+          lines = kept;
+        }
+      }
+      if (args.interactableOnly === true) {
+        lines = lines.filter(l => /patterns=\[/.test(l.raw));
+      }
+      if (args.find) {
+        let re;
+        try { re = new RegExp(String(args.find), 'i'); } catch { re = new RegExp(String(args.find).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'); }
+        lines = lines.filter(l => re.test(l.raw));
+      }
+      const snapId = res.snapshotId;
+      const outTree = lines.map(l => l.raw).join('\n');
+      const parsed = lines.map((l, idx) => ({
+        label: idx, elementId: l.rawId, controlType: l.controlType, name: l.name,
+        automationId: l.automationId, line: l.raw.trim(),
+      }));
+      const storedLines = allLines;
+      let diff;
+      if (args.sinceSnapId && snapshotStore.has(String(args.sinceSnapId))) {
+        diff = linesDiff(snapshotStore.get(String(args.sinceSnapId)).lines, storedLines);
+      }
+      if (snapId) storeLimited(snapshotStore, String(snapId), { ts: Date.now(), windowId: row.windowId, lines: storedLines, rawTree });
+      return {
+        ok: true, snapId, snapshotId: snapId,
+        windowId: res.windowId || row.windowId, tree: outTree, elements: parsed, count: lines.length,
+        truncated: !!res.truncated, hasUnreadableElements: !!res.hasUnreadableElements,
+        ...(diff ? { diff: { added: diff.added, removed: diff.removed, changed: diff.changed, counts: { added: diff.added.length, removed: diff.removed.length, changed: diff.changed.length } } } : {}),
+        windows: Array.isArray(res.windows) ? res.windows.map(w => ({ windowId: w.windowId, title: w.title, bounds: w.bounds, isOnScreen: w.isOnScreen !== false })) : [],
+      };
+    }
+    case 'liveframe': {
+      // Live preview source for the isolated desktop: silently refresh one small frame of the
+      // window the agent last touched (or the largest/foreground window) into a fixed file.
+      try {
+        const rows = (await enumerateWindows(true)).filter(r => r && r.isOnScreen !== false && (r.title || r.app));
+        if (!rows.length) return { ok: true, empty: true, ts: Date.now() };
+        let row = rows.find(r => sandboxLastHwnd && String(r.hwnd) === sandboxLastHwnd);
+        if (!row) row = rows.find(r => r.foreground);
+        if (!row) row = rows.slice().sort((a, b) => ((b.bounds?.width || 0) * (b.bounds?.height || 0)) - ((a.bounds?.width || 0) * (a.bounds?.height || 0)))[0];
+        try { await getAppForRow(row); } catch {}
+        const outFile = path.join(STATE_DIR, 'sandbox_live.png');
+        const tmpFile = path.join(STATE_DIR, `sandbox_live_${process.pid}_tmp.png`);
+        let got = false;
+        try {
+          const res = await windowCall(row, 'screenshot', { appHandle: row.appHandle, windowId: row.windowId });
+          const b64 = res && res.data ? res.data : '';
+          if (b64) { fs.writeFileSync(tmpFile, Buffer.from(b64, 'base64')); got = true; }
+        } catch (e) {}
+        if (!got && process.env.WIN_DO_SANDBOX) {
+          const pc = await nativeCall(['printshot', String(row.hwnd), tmpFile, '520', '520']);
+          got = !!(pc && pc.ok);
+        }
+        if (!got) return { ok: false, error: 'capture failed', title: row.title || row.app || '' };
+        try { fs.renameSync(tmpFile, outFile); } catch { try { fs.copyFileSync(tmpFile, outFile); fs.unlinkSync(tmpFile); } catch {} }
+        return { ok: true, path: outFile, hwnd: String(row.hwnd), title: row.title || row.app || '', ts: Date.now() };
+      } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+    }
+    case 'screenshot': {
+      const maxWidth = Number(args.maxWidth) > 0 ? Math.trunc(Number(args.maxWidth)) : 0;
+      const maxEdge = Number(args.maxEdge) > 0 ? Math.trunc(Number(args.maxEdge)) : 0;
+      const ts = Date.now();
+      if (args.fullScreen) {
+        const file = path.join(SHOT_DIR, `${ts}-screen.png`);
+        const cap = await nativeCall(['screencap', file, maxWidth, maxEdge]);
+        if (!cap.ok) throw fail(cap.code || 'action_failed', cap.error || 'screen capture failed');
+        const shotId = path.basename(file, '.png');
+        const srcW = cap.sourceWidth || cap.width, srcH = cap.sourceHeight || cap.height;
+        const entry = { ts, path: file, width: cap.width, height: cap.height, scale: cap.scale || (cap.width / Math.max(1, srcW)), windowId: '', bounds: null, originX: cap.originX || 0, originY: cap.originY || 0 };
+        storeLimited(shotStore, shotId, entry);
+        return {
+          ok: true, shotId, path: file, width: cap.width, height: cap.height,
+          imageSize: { width: cap.width, height: cap.height }, scale: entry.scale,
+          screenRect: { x: cap.originX || 0, y: cap.originY || 0, width: srcW, height: srcH },
+          bounds: entry.screenRect, fullScreen: true, coordinateSpace: 'screen-pixels',
+          maxWidth: maxWidth || undefined, maxEdge: maxEdge || undefined,
+        };
+      }
+      const row = await rowCache();
+      const rawFile = path.join(SHOT_DIR, `${ts}-${row.windowId}.png`);
+      let res;
+      try {
+        res = await windowCall(row, 'screenshot', { appHandle: row.appHandle, windowId: row.windowId });
+        const b64 = res.data || '';
+        if (!b64) throw new Error('empty window capture');
+        fs.writeFileSync(rawFile, Buffer.from(b64, 'base64'));
+      } catch (capErr) {
+        // Isolated desktop (non-active Windows desktop): DSH capture has no usable frame,
+        // fall back to PrintWindow via the native helper running on that desktop.
+        if (!process.env.WIN_DO_SANDBOX) throw capErr;
+        const pc = await nativeCall(['printshot', String(row.hwnd), rawFile, '0', '0']);
+        if (!pc.ok) throw capErr;
+        res = { pixelWidth: pc.sourceWidth, pixelHeight: pc.sourceHeight, bounds: row.bounds, windowId: row.windowId };
+      }
+      let finalFile = rawFile;
+      const bounds = res.bounds || row.bounds || { x: 0, y: 0, width: res.pixelWidth, height: res.pixelHeight };
+      let srcW = res.pixelWidth, srcH = res.pixelHeight;
+      let scale = 1, originX = 0, originY = 0, regionApplied = null;
+      const wantRegion = Array.isArray(args.region) && args.region.length === 4;
+      if (wantRegion || maxWidth || maxEdge) {
+        let cx = 0, cy = 0, cw = srcW, ch = srcH;
+        if (wantRegion) {
+          const [rx, ry, rw, rh] = args.region.map(Number);
+          cx = Math.max(0, Math.round(rx - bounds.x));
+          cy = Math.max(0, Math.round(ry - bounds.y));
+          cw = Math.max(1, Math.round(rw));
+          ch = Math.max(1, Math.round(rh));
+          if (cx + cw > srcW) cw = Math.max(1, srcW - cx);
+          if (cy + ch > srcH) ch = Math.max(1, srcH - cy);
+          regionApplied = [bounds.x + cx, bounds.y + cy, cw, ch];
+        }
+        finalFile = path.join(SHOT_DIR, `${ts}-${row.windowId}-edit.png`);
+        const img = await nativeCall(['img', rawFile, finalFile, cx, cy, cw, ch, maxWidth, maxEdge]);
+        if (!img.ok) throw fail(img.code || 'action_failed', img.error || 'image processing failed');
+        srcW = cw; srcH = ch; scale = img.scale || 1; originX = cx; originY = cy;
+        try { fs.unlinkSync(rawFile); } catch {}
+      }
+      const finalSize = finalFile === rawFile ? { width: res.pixelWidth, height: res.pixelHeight } : await (async () => {
+        const st = fs.statSync(finalFile);
+        const bw = fs.readFileSync(finalFile);
+        const w = bw.readUInt32BE(16), h = bw.readUInt32BE(20);
+        return { width: w, height: h, st };
+      })();
+      const shotId = path.basename(finalFile, '.png');
+      const screenRect = { x: bounds.x + originX, y: bounds.y + originY, width: srcW, height: srcH };
+      const entry = { ts, path: finalFile, width: finalSize.width, height: finalSize.height, scale, windowId: String(row.windowId), bounds, originX, originY };
+      storeLimited(shotStore, shotId, entry);
+      if (process.env.WIN_DO_SANDBOX) {
+        try {
+          fs.writeFileSync(path.join(STATE_DIR, 'sandbox_last.json'), JSON.stringify({ shotPath: finalFile, hwnd: String(row.hwnd), title: row.title || row.app || '', ts }));
+          fs.appendFileSync(path.join(STATE_DIR, 'sandbox_shots.txt'), finalFile + '\n');
+        } catch {}
+      }
+      return {
+        ok: true, shotId, path: finalFile, width: finalSize.width, height: finalSize.height,
+        imageSize: { width: finalSize.width, height: finalSize.height }, scale,
+        screenRect, bounds, windowId: res.windowId || row.windowId,
+        coordinateSpace: 'window-pixels',
+        regionApplied: regionApplied || undefined,
+        maxWidth: maxWidth || undefined, maxEdge: maxEdge || undefined,
+        identity: { hwnd: String(row.hwnd), title: row.title, app: row.app, exe: row.exe },
+      };
+    }
+    case 'click': {
+      const row = await rowCache();
+      const a = resolvePointerSpace(row, args);
+      const p = buildWindowActionParams(row, a);
+      if (a.elementId) {
+        if (!a.snapshotId && a.snapId) p.snapshotId = a.snapId;
+        if (!p.snapshotId) throw fail('invalid_argument', 'elementId 需要同时提供 snapshotId');
+      } else {
+        if (typeof a.x !== 'number' || typeof a.y !== 'number') throw fail('invalid_argument', 'click 需要 x/y 或 elementId+snapshotId');
+        if (typeof a.label === 'number' && a.snapId && !snapshotStore.has(String(a.snapId))) throw fail('stale_snapshot', 'snapId has expired; take a fresh snapshot');
+      }
+      const res = await windowCall(row, 'click', p, a, true);
+      return { ok: true, windowId: row.windowId, result: res, ...(a._shotMapped ? { mapped: { x: a.x, y: a.y } } : {}) };
+    }
+    case 'hover':
+    case 'mouseMove':
+    case 'mousemove': {
+      const row = await rowCache();
+      const p = buildWindowActionParams(row, args);
+      if (args.elementId) { if (!args.snapshotId) throw new Error('elementId 需要 snapshotId'); }
+      else if (typeof args.x !== 'number' || typeof args.y !== 'number') throw new Error('hover 需要 x/y');
+      const res = await windowCall(row, 'mouseMove', p, args, true);
+      return { ok: true, windowId: row.windowId, result: res };
+    }
+    case 'drag': {
+      const row = await rowCache();
+      const p = buildWindowActionParams(row, args);
+      if ([args.fromX, args.fromY, args.toX, args.toY].some(v => typeof v !== 'number')) throw new Error('drag 需要 fromX/fromY/toX/toY');
+      const res = await windowCall(row, 'drag', p, args, true);
+      return { ok: true, windowId: row.windowId, result: res };
+    }
+    case 'scroll': {
+      const row = await rowCache();
+      const p = buildWindowActionParams(row, args);
+      if (typeof args.x !== 'number' || typeof args.y !== 'number') throw new Error('scroll 需要 x/y');
+      p.deltaLinesX = args.deltaLinesX || 0;
+      p.deltaLinesY = args.deltaLinesY || 0;
+      const res = await windowCall(row, 'scroll', p, args, true);
+      return { ok: true, windowId: row.windowId, result: res };
+    }
+    case 'type':
+    case 'typeText': {
+      const row = await rowCache();
+      if (typeof args.text !== 'string') throw new Error('type 需要 text');
+      const p = { appHandle: row.appHandle, windowId: row.windowId, text: args.text };
+      const res = await windowCall(row, 'typeText', p, args, false);
+      return { ok: true, windowId: row.windowId, result: res };
+    }
+    case 'paste': {
+      const row = await rowCache();
+      if (typeof args.text !== 'string') throw new Error('paste 需要 text');
+      const p = { appHandle: row.appHandle, windowId: row.windowId, text: args.text };
+      if (args.format) p.format = args.format;
+      const res = await windowCall(row, 'paste', p, args, false);
+      return { ok: true, windowId: row.windowId, result: res };
+    }
+    case 'key':
+    case 'pressKey': {
+      const row = await rowCache();
+      if (!args.key) throw new Error('key 需要 key');
+      const p = buildWindowActionParams(row, args);
+      const res = await windowCall(row, 'pressKey', p, args, false);
+      return { ok: true, windowId: row.windowId, result: res };
+    }
+    case 'sendKeyEvent': {
+      const row = await rowCache();
+      if (!args.key || !args.direction) throw new Error('sendKeyEvent 需要 key/direction');
+      const p = buildWindowActionParams(row, args);
+      const res = await windowCall(row, 'sendKeyEvent', p, args, false);
+      return { ok: true, windowId: row.windowId, result: res };
+    }
+    case 'invoke': {
+      const row = await rowCache();
+      if (!args.snapshotId || !args.elementId) throw new Error('invoke 需要 snapshotId + elementId');
+      const p = buildWindowActionParams(row, args);
+      const res = await windowCall(row, 'invoke', p, args, true);
+      return { ok: true, windowId: row.windowId, result: res };
+    }
+    case 'setValue': {
+      const row = await rowCache();
+      if (!args.snapshotId || !args.elementId || args.value === undefined) throw new Error('setValue 需要 snapshotId + elementId + value');
+      const p = buildWindowActionParams(row, args);
+      const res = await windowCall(row, 'setValue', p, args, true);
+      return { ok: true, windowId: row.windowId, result: res };
+    }
+    case 'activate': {
+      const row = await rowCache();
+      const res = await helper.call('activate', { appHandle: row.appHandle });
+      const w = (res && res.windowId) || row.windowId;
+      animator.focus(w).catch(() => {});
+      return { ok: true, result: res };
+    }
+    case 'show': {
+      const row = await rowCache();
+      const p = { appHandle: row.appHandle, windowId: row.windowId };
+      const res = await helper.call('show', p);
+      const w = (res && res.windowId) || row.windowId;
+      animator.focus(w).catch(() => {});
+      return { ok: true, result: res };
+    }
+    case 'launch': {
+      let selector = args.selector || args.exe || '';
+      if (!selector) {
+        const q = String(args.app || '').toLowerCase();
+        if (!q) throw new Error('launch 需要 selector / exe / app');
+        const apps = await helper.call('listApps', {});
+        const found = apps.find(a => String(a.id).toLowerCase() === q || String(a.name).toLowerCase().includes(q));
+        if (!found) throw new Error('未找到要启动的应用，请传 exe 绝对路径或 selector');
+        selector = found.id;
+      }
+      const cfg = getConfig();
+      if (cfg.appLaunchAllowed === false) throw fail('app_launch_denied', 'appLaunchAllowed is false in policy.json');
+      if (Array.isArray(cfg.appLaunchAllow) && cfg.appLaunchAllow.length > 0) {
+        const allow = cfg.appLaunchAllow.map(String).map(s => s.toLowerCase());
+        const targets = [String(args.target || ''), String(args.app || ''), String(args.selector || ''), String(args.exe || '')].filter(Boolean).map(s => s.toLowerCase());
+        if (!targets.some(t => allow.includes(t))) throw fail('app_launch_denied', 'target is not in appLaunchAllow');
+      }
+      const got = await helper.call('getApp', { selector });
+      const res = await helper.call('launchApp', { appHandle: got.appHandle });
+      return { ok: true, result: res };
+    }
+    case 'openUrl': {
+      // Open a URL INSIDE the given browser window (hwnd), never via
+      // Start-Process msedge (which lands in whichever Edge window happens to
+      // be most recently active — wrong when the user has several).
+      const row = await rowCache();
+      const url = String(args.url || '').trim();
+      if (!url) throw new Error('openUrl 需要 url');
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const keyCall = async (key, modifiers) => {
+        const ka = { key };
+        if (modifiers) ka.modifiers = modifiers;
+        if (args.useSystemInput !== undefined) ka.useSystemInput = args.useSystemInput;
+        const p = buildWindowActionParams(row, ka);
+        return windowCall(row, 'pressKey', p, ka, false);
+      };
+      const newTab = args.newTab !== false;
+      if (newTab) { await keyCall('T', ['CTRL']); await sleep(650); }
+      await keyCall('L', ['CTRL']); await sleep(220);
+      const tp = { appHandle: row.appHandle, windowId: row.windowId, text: url };
+      let typed = false, lastErr = null;
+      for (let i = 0; i < 5 && !typed; i++) {
+        try { await windowCall(row, 'typeText', tp, args, false); typed = true; }
+        catch (e) {
+          lastErr = e;
+          if (!/USER_ACTIVE/i.test(String((e && e.message) || e))) throw e;
+          await sleep(1500);
+        }
+      }
+      if (!typed) throw lastErr || new Error('typeText failed');
+      await sleep(180);
+      await keyCall('ENTER');
+      return { ok: true, windowId: row.windowId, url, newTab };
+    }
+    case 'monitors': {
+      const res = await nativeCall(['monitors']);
+      if (!res.ok) throw fail(res.code || 'action_failed', res.error || 'monitors failed');
+      return res;
+    }
+    case 'get': {
+      const row = await rowCache();
+      let query = args.elementName ? String(args.elementName) : '';
+      if (!query && args.label !== undefined) {
+        const sid = args.snapId || args.snapshotId;
+        if (!sid) throw fail('invalid_argument', 'label requires snapId');
+        query = elementQueryFromSnapshot(sid, args.label);
+      }
+      if (!query) throw fail('invalid_argument', 'get needs elementName or label+snapId');
+      const res = await nativeCall(['get', row.windowId, String(args.property || 'value'), query]);
+      if (!res.ok) throw fail(res.code || 'uia_probe_failed', res.error || 'get failed');
+      return Object.assign({ windowId: row.windowId }, res);
+    }
+    case 'focus': {
+      const row = await rowCache();
+      let query = args.elementName ? String(args.elementName) : '';
+      if (!query && args.label !== undefined) {
+        const sid = args.snapId || args.snapshotId;
+        if (!sid) throw fail('invalid_argument', 'label requires snapId');
+        query = elementQueryFromSnapshot(sid, args.label);
+      }
+      if (!query) throw fail('invalid_argument', 'focus needs elementName or label+snapId');
+      const res = await nativeCall(['focus', row.windowId, query]);
+      if (!res.ok) throw fail(res.code || 'action_failed', res.error || 'focus failed');
+      animator.focus(row.windowId).catch(() => {});
+      return Object.assign({ windowId: row.windowId }, res);
+    }
+    case 'wait': {
+      const cond = String(args.condition || 'element');
+      const timeoutMs = Math.max(0, Math.min(30000, args.timeoutMs === undefined ? 3000 : Number(args.timeoutMs)));
+      const started = Date.now();
+      if (!['element', 'window', 'idle'].includes(cond)) throw fail('invalid_argument', 'condition must be element|window|idle');
+      if (cond === 'element') {
+        let query = args.elementName ? String(args.elementName) : '';
+        if (!query && args.label !== undefined) {
+          const sid = args.snapId || args.snapshotId;
+          if (!sid) throw fail('invalid_argument', 'label requires snapId');
+          query = elementQueryFromSnapshot(sid, args.label);
+        }
+        if (!query) throw fail('invalid_argument', 'condition=element needs elementName');
+        const row = await rowCache();
+        const state = args.state === 'enabled' ? 'enabled' : 'exists';
+        const res = await nativeCall(['waitel', row.windowId, query, state, timeoutMs], timeoutMs + 4000);
+        if (res.ok) return Object.assign({ condition: cond, windowId: row.windowId, state }, res, { elapsedMs: res.elapsedMs ?? (Date.now() - started) });
+        if (res.code === 'timeout') return { ok: false, code: 'timeout', detail: 'timeout', condition: cond, windowId: row.windowId, elapsedMs: res.elapsedMs ?? (Date.now() - started), note: 'the condition did not hold inside timeoutMs; this is an answer, not a failure' };
+        throw fail(res.code || 'action_failed', res.error || 'wait element failed');
+      }
+      if (cond === 'window') {
+        const needle = String(args.titleContains || '').toLowerCase();
+        if (!needle) throw fail('invalid_argument', 'condition=window needs titleContains');
+        while (true) {
+          const rows = await enumerateWindows(true);
+          const hit = rows.find(r => String(r.title || '').toLowerCase().includes(needle));
+          if (hit) return { ok: true, condition: cond, found: true, elapsedMs: Date.now() - started, window: { hwnd: hit.hwnd, windowId: hit.hwnd, title: hit.title, app: hit.app, pid: hit.pid, bounds: hit.bounds, foreground: !!hit.foreground } };
+          if (Date.now() - started >= timeoutMs) return { ok: false, code: 'timeout', detail: 'timeout', condition: cond, elapsedMs: Date.now() - started };
+          await new Promise(r => setTimeout(r, Math.min(100, Math.max(1, timeoutMs - (Date.now() - started)))));
+        }
+      }
+      const idleNeed = Number(args.idleMs);
+      if (!(idleNeed > 0)) throw fail('invalid_argument', 'condition=idle needs idleMs > 0');
+      while (true) {
+        const r = await nativeCall(['idle']);
+        const idleNow = r && r.ok ? Number(r.idleMs) : 0;
+        if (idleNow >= idleNeed) return { ok: true, condition: cond, idleMs: idleNow, elapsedMs: Date.now() - started };
+        if (Date.now() - started >= timeoutMs) return { ok: false, code: 'timeout', detail: 'timeout', condition: cond, elapsedMs: Date.now() - started };
+        await new Promise(r2 => setTimeout(r2, Math.min(100, Math.max(1, timeoutMs - (Date.now() - started)))));
+      }
+    }
+    case 'clipboard': {
+      const op = String(args.op || 'read').toLowerCase();
+      if (op === 'read' || op === 'get') {
+        const fmt = String(args.format || 'text').toLowerCase();
+        if (fmt === 'image') {
+          const out = path.join(SHOT_DIR, `${Date.now()}-clip.png`);
+          const res = await nativeCall(['clip', 'get', 'image', out]);
+          if (!res.ok) throw fail(res.code || 'action_failed', res.error || 'clipboard read failed');
+          if (res.present) {
+            const shotId = path.basename(out, '.png');
+            storeLimited(shotStore, shotId, { ts: Date.now(), path: out, width: res.width, height: res.height, scale: 1, windowId: '', originX: 0, originY: 0 });
+            return { ok: true, op: 'read', format: 'image', present: true, path: out, shotId, width: res.width, height: res.height };
+          }
+          return { ok: true, op: 'read', format: 'image', present: false };
+        }
+        const res = await nativeCall(['clip', 'get', 'text']);
+        if (!res.ok) throw fail(res.code || 'action_failed', res.error || 'clipboard read failed');
+        const txt = String(res.text || '');
+        const capped = txt.length > 65536 ? txt.slice(0, 65536) : txt;
+        return { ok: true, op: 'read', format: 'text', length: res.length, text: capped, truncated: txt.length > 65536 };
+      }
+      if (op === 'write' || op === 'set') {
+        const fmt = String(args.format || 'text').toLowerCase();
+        if (fmt === 'image') {
+          const shot = shotStore.get(String(args.shotId || ''));
+          if (!shot || !fs.existsSync(shot.path)) throw fail('stale_screenshot', 'format=image needs a valid shotId');
+          const res = await nativeCall(['clip', 'setimage', shot.path]);
+          if (!res.ok) throw fail(res.code || 'action_failed', res.error || 'clipboard write failed');
+          return { ok: true, op: 'write', format: 'image', width: res.width, height: res.height, length: 0 };
+        }
+        if (typeof args.text !== 'string') throw fail('invalid_argument', 'clipboard write needs text');
+        if (args.text.length > 65536) throw fail('invalid_argument', 'clipboard text exceeds 64 KB cap');
+        const res = await nativeCall(['clip', 'set', args.text]);
+        if (!res.ok) throw fail(res.code || 'action_failed', res.error || 'clipboard write failed');
+        return { ok: true, op: 'write', format: 'text', length: args.text.length };
+      }
+      if (op === 'clear') {
+        const res = await nativeCall(['clip', 'clear']);
+        if (!res.ok) throw fail(res.code || 'action_failed', res.error || 'clipboard clear failed');
+        return { ok: true, op: 'clear' };
+      }
+      throw fail('invalid_argument', 'clipboard op must be read|write|clear');
+    }
+    case 'window': {
+      const row = await rowCache();
+      const opMap = { minimize: 'min', min: 'min', restore: 'rest', rest: 'rest', maximize: 'max', max: 'max', move: 'move', resize: 'resize', topmost: 'topmost', get: 'get' };
+      const op = opMap[String(args.op || '').toLowerCase()];
+      if (!op) throw fail('invalid_argument', 'window op must be min|rest|move|resize|topmost|get|maximize');
+      const argv = ['window', op, row.windowId];
+      if (op === 'move') {
+        if (typeof args.x !== 'number' || typeof args.y !== 'number') throw fail('invalid_argument', 'window move needs x,y');
+        argv.push(Math.round(args.x), Math.round(args.y));
+      } else if (op === 'resize') {
+        if (!(Number(args.width) >= 1) || !(Number(args.height) >= 1)) throw fail('invalid_argument', 'window resize needs width,height >= 1');
+        argv.push(Math.round(Number(args.width)), Math.round(Number(args.height)));
+      } else if (op === 'topmost') {
+        argv.push(args.topmost === false || args.on === false ? '0' : '1');
+      }
+      let target = op;
+      // Native helper does not implement "max" with that spelling: use rest for max fallback? handled below.
+      if (target === 'max') { argv[1] = 'max'; }
+      const res = await nativeCall(argv);
+      if (!res.ok) throw fail(res.code || 'window_unavailable', res.error || 'window op failed');
+      if (op !== 'get' && op !== 'min') animator.focus(row.windowId).catch(() => {});
+      return Object.assign({ op }, res);
+    }
+    case 'mouse': {
+      const direction = String(args.direction || '').toLowerCase();
+      if (direction !== 'down' && direction !== 'up') throw fail('invalid_argument', 'mouse needs direction=down|up');
+      const btn = String(args.mouseButton || 'left').toLowerCase();
+      if (!['left', 'right', 'middle'].includes(btn)) throw fail('invalid_argument', 'mouseButton must be left|right|middle');
+      const res = await nativeCall(['mouse', direction, btn]);
+      if (!res.ok) throw fail(res.code || 'mouse_inject_unavailable', res.error || 'mouse injection failed');
+      return res;
+    }
+    case 'handoff': {
+      const op = String(args.op || 'status').toLowerCase();
+      const now = Date.now();
+      if (lease && lease.expiresAt <= now) lease = null;
+      if (op === 'hold') {
+        const ttlMs = Math.max(1000, Math.min(3600000, Number(args.ttlMs) > 0 ? Number(args.ttlMs) : 600000));
+        lease = { owner: String(args.owner || 'owner'), ttlMs, acquiredAt: now, expiresAt: now + ttlMs };
+        return { ok: true, op: 'hold', lease: Object.assign({}, lease, { remainingMs: ttlMs }) };
+      }
+      if (op === 'release') { lease = null; return { ok: true, op: 'release', active: false }; }
+      if (op === 'status') return { ok: true, op: 'status', active: !!lease, lease: lease ? Object.assign({}, lease, { remainingMs: Math.max(0, lease.expiresAt - now) }) : null };
+      throw fail('invalid_argument', 'handoff op must be hold|release|status');
+    }
+    case 'highlight': {
+      // Focus indicator for non-wscall executors (e.g. local CDP browser workflows):
+      // keep the same single-window cobalt border + preview as normal window actions.
+      if (args.off) {
+        try { previews.stopAll(); } catch {}
+        try { await animator.clear(); } catch {}
+        return { ok: true, off: true, previews: previews.activeHwnds() };
+      }
+      if (!args.hwnd) throw fail('invalid_argument', 'highlight requires hwnd or off:true');
+      const row = await findWindow(args.hwnd, true);
+      previews.open(row);
+      try { await animator.focus(row.windowId); } catch {}
+      return { ok: true, hwnd: String(row.hwnd), windowId: row.windowId, previews: previews.activeHwnds() };
+    }
+    case 'preview': {
+      if (args.off) {
+        if (args.hwnd) previews.closeHwnd(args.hwnd);
+        else previews.closeAllForUser();
+        return { ok: true, previews: previews.activeHwnds() };
+      }
+      if (args.hwnd || args.on) {
+        let row;
+        if (args.hwnd) {
+          row = await findWindow(args.hwnd, true);
+        } else {
+          row = await rowCache();
+        }
+        previews.open(row);
+        return { ok: true, previews: previews.activeHwnds() };
+      }
+      return { ok: true, previews: previews.activeHwnds() };
+    }
+    case 'status': {
+      const now = Date.now();
+      if (lease && lease.expiresAt <= now) lease = null;
+      const cfg = getConfig();
+      return {
+        ok: true, pid: process.pid, port: PORT,
+        engine: 'dsh-cua-native', helperReady: helper.isReady(), animatorRunning: animator.isRunning(), cursorRunning: cursor.isRunning(), cursorLastMoveMs: cursor.lastMoveMs,
+        previews: previews.activeHwnds(),
+        focus: animator.lastFocus || '', queue: 0,
+        lease: lease ? Object.assign({}, lease, { remainingMs: Math.max(0, lease.expiresAt - now) }) : null,
+        policy: cfg.policy,
+        gates: { takeoverAllowed: !!cfg.takeoverAllowed, mouseInjectAllowed: !!cfg.mouseInjectAllowed, keyInjectAllowed: !!cfg.keyInjectAllowed, appLaunchAllowed: cfg.appLaunchAllowed !== false },
+        auditFile: AUDIT_FILE,
+        uptimeSec: Math.round((now - startedAt) / 1000),
+      };
+    }
+    default:
+      throw fail('invalid_argument', `未知 action: ${action}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Policy / audit / level (metadata mirrors DSH's four tiers; our bridge defaults to balanced)
+//   L4 silent:    windows, monitors, status, snapshot, screenshot, preview, get, wait, apps, handoff, window get
+//   L3 background restore: click/type/key/scroll/hover/drag/invoke/setValue/paste/window ops/openUrl/focus/clipboard/launch
+//   L2 foreground flash: activate/show
+//   L1 system input: useSystemInput:true, takeover:true, mouse down/up (requires policy=full + switches)
+// ---------------------------------------------------------------------------
+const L4_ACTIONS = new Set(['windows', 'monitors', 'status', 'snapshot', 'screenshot', 'liveframe', 'get', 'wait', 'preview', 'highlight', 'apps', 'handoff', 'sequence']);
+function classifyAction(action, args) {
+  if (action === 'mouse') return { level: 1, door: 'takeover' };
+  if (args && (args.useSystemInput === true || args.takeover === true)) return { level: 1, door: 'takeover' };
+  if (action === 'activate' || action === 'show') return { level: 2, door: 'foreground-flash' };
+  if (action === 'clipboard') {
+    const op = String((args && args.op) || 'read').toLowerCase();
+    return (op === 'read' || op === 'get') ? { level: 4, door: 'silent' } : { level: 4, door: 'silent' };
+  }
+  if (L4_ACTIONS.has(action)) return { level: 4, door: 'silent' };
+  if (action === 'window' && String((args && args.op) || '').toLowerCase() === 'get') return { level: 4, door: 'silent' };
+  return { level: 3, door: 'background' };
+}
+function auditArgs(args) {
+  const out = {};
+  if (!args || typeof args !== 'object') return out;
+  for (const k of ['action', 'hwnd', 'windowId', 'space', 'shotId', 'snapshotId', 'snapId', 'label', 'elementId', 'elementName', 'property', 'condition', 'op', 'state', 'format', 'mouseButton', 'key', 'url', 'timeoutMs', 'ttlMs', 'maxElements', 'maxWidth', 'maxEdge', 'fullScreen']) {
+    if (args[k] !== undefined) out[k] = args[k];
+  }
+  if (typeof args.text === 'string') out.textLength = args.text.length;
+  if (typeof args.value === 'string') out.valueLength = args.value.length;
+  if (Array.isArray(args.actions)) out.steps = args.actions.length;
+  if (Array.isArray(args.steps)) out.steps = args.steps.length;
+  return out;
+}
+async function handleAction(args) {
+  const action = String((args && args.action) || '').trim();
+  const isBatch = Array.isArray(args && args.actions) || (action === 'sequence' && Array.isArray(args && args.steps));
+  if (isBatch) return handleActionInner(args);
+  const cfg = getConfig();
+  const { level, door } = classifyAction(action, args);
+  const started = Date.now();
+  const isClipRead = action === 'clipboard' && ['read', 'get'].includes(String((args && args.op) || 'read').toLowerCase());
+  try {
+    if (!action) throw fail('invalid_argument', '缺少 action');
+    if (cfg.policy === 'readonly' && !(L4_ACTIONS.has(action) || (action === 'window' && String(args && args.op) === 'get') || isClipRead)) {
+      throw fail('policy_denied', `policy=readonly refuses write action '${action}'`);
+    }
+    if (!['readonly', 'quiet', 'balanced', 'full'].includes(cfg.policy)) throw fail('policy_denied', `unknown policy '${cfg.policy}'`);
+    if (level === 1) {
+      if (action === 'mouse') {
+        if (!(cfg.policy === 'full' && cfg.takeoverAllowed && cfg.mouseInjectAllowed && args.takeover === true)) {
+          throw fail(cfg.policy !== 'full' ? 'policy_denied' : 'mouse_inject_unavailable',
+            'action=mouse needs policy=full + takeoverAllowed + mouseInjectAllowed in policy.json and explicit takeover:true (and keyInjectAllowed if applicable)');
+        }
+      } else if (!(cfg.policy === 'full' && cfg.takeoverAllowed && args.takeover === true)) {
+        throw fail(cfg.policy !== 'full' ? 'policy_denied' : 'takeover_unavailable',
+          'L1 system-input needs policy=full + takeoverAllowed in policy.json and explicit takeover:true');
+      }
+    }
+    const resp = await handleActionInner(args);
+    if (resp && typeof resp === 'object') {
+      if (resp.level === undefined) resp.level = level;
+      if (resp.door === undefined) resp.door = door;
+    }
+    if (action !== 'liveframe') auditEvent({ action, args: auditArgs(args), level, door, ok: !(resp && resp.ok === false), code: resp && resp.code, ms: Date.now() - started });
+    return resp;
+  } catch (e) {
+    if (action !== 'liveframe') auditEvent({ action, args: auditArgs(args), level, door, ok: false, code: e.code || 'action_failed', error: String(e.message || e).slice(0, 240), ms: Date.now() - started });
+    throw e;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Server loop
+// ---------------------------------------------------------------------------
+let server = null;
+let shuttingDown = false;
+const startedAt = Date.now();
+
+async function shutdown(reason) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log('[shutdown]', reason || '');
+  try { if (winenumPipe) winenumPipe.kill(); } catch {}
+  try { previews.stopAll(); } catch {}
+  try { await cursor.close(); } catch {}
+  try { await animator.close(); } catch {}
+  try { await helper.close(); } catch {}
+  try { server && server.close(); } catch {}
+  try { fs.unlinkSync(PID_FILE); } catch {}
+  setTimeout(() => process.exit(0), 50);
+}
+
+let chain = Promise.resolve();
+function enqueue(fn) {
+  const next = chain.then(fn, fn);
+  chain = next.catch(() => {});
+  return next;
+}
+
+function startServer() {
+  fs.writeFileSync(PID_FILE, String(process.pid));
+  server = net.createServer(conn => {
+    let buf = '';
+    conn.setEncoding('utf8');
+    conn.on('error', () => {});
+    conn.on('data', chunk => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        lastActivity = Date.now();
+        idleHandled = false;
+        let req;
+        try { req = JSON.parse(line); } catch (e) {
+          conn.write(JSON.stringify({ ok: false, error: 'bad json: ' + e.message }) + '\n');
+          continue;
+        }
+        if (req._ping) { conn.write(JSON.stringify({ ok: true, pong: true }) + '\n'); continue; }
+        if (req._stop) req.action = 'stop';
+        enqueue(async () => {
+          if (req.action === 'stop') {
+            conn.write(JSON.stringify({ ok: true, stopped: true }) + '\n', () => shutdown('stop action'));
+            return;
+          }
+          let resp;
+          try {
+            resp = await handleAction(req);
+          } catch (e) {
+            resp = { ok: false, error: e.message || String(e), code: e.code || undefined };
+            log('[action error]', req.action, e.message);
+          }
+          try { conn.write(JSON.stringify(resp) + '\n'); } catch {}
+        });
+      }
+    });
+  });
+  server.on('error', err => {
+    log('[server error]', err.message);
+    process.exit(1);
+  });
+  server.listen(PORT, HOST, () => log('[server listening]', PORT, 'pid', process.pid));
+  setInterval(() => {
+    if (shuttingDown) return;
+    const now = Date.now();
+    if (!idleHandled && now - lastActivity > SOFT_IDLE_MS) {
+      // No request for a while: assume the task was interrupted/finished.
+      // Clear the highlight overlay and close the preview window.
+      idleHandled = true;
+      if (animator.isRunning()) animator.clear().catch(() => {});
+      if (cursor.isRunning()) cursor.hide().catch(() => {});
+    }
+    previews.cleanupIdle(now, SOFT_IDLE_MS, DETACHED_IDLE_MS);
+    if (now - lastActivity > IDLE_MS) shutdown('idle');
+  }, 2000);
+}
+
+if (process.argv.includes('--daemon')) {
+  startServer();
+} else {
+  startServer();
+}
+
+process.on('SIGINT', () => shutdown('sigint'));
+process.on('SIGTERM', () => shutdown('sigterm'));
