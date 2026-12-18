@@ -2,6 +2,11 @@
 
 ## 未发布（累积中，发版时统一升 VERSION）
 
+### 虚拟指针改回 Codex 同款光标素材 + 光晕
+- 从本机安装的 Codex 包（`WindowsApps\OpenAI.Codex_*\app\resources\webview.asar` 的 `browser-agent-cursor` 组件）里提取了它实际引用的 46×48 箭头 PNG（黑底白描边），按 Codex 的 23×24 尺寸原样内嵌到 `src/virtual-cursor.cs`，热点对齐箭头尖端；同时照搬 Codex 的 CSS `drop-shadow(0 0 6px accent 90%) + drop-shadow(0 0 15px accent 48%)` 双层 accent（#339cff）光晕（高斯模糊烘焙）——Codex 的「残光」就是这圈光晕，并没有长拖尾。
+- 照 Codex 组件移植了运动姿态：移动时朝速度方向旋转、按速度沿运动方向压扁（最多约 0.8），停下回正后 1.41 秒内 ±12.5° 衰减轻晃（think 抖动）；点击/拖拽波纹保留。
+- 起因：用户要求读取 Codex 光标文件按它的风格做，替代上一版自绘的长拖尾。
+
 ### 虚拟指针行为重做 + 接管即亮高光/预览 + 残光拖尾
 - `src/virtual-cursor.cs`：新增 `place` 操作（窗口接管时指针直接落在窗口中心作基点，无滑动）；删除 30 秒空闲自动隐藏（`wantVisible = hasPos && !forceHidden`），指针只由 `hide`/退出隐藏。新增蓝色残光拖尾：外层柔光带 + 内层亮芯 + 头部亮点，沿轨迹由粗到细、停下后约 0.55s 消散，色系同 Codex 电脑操控光标（#339cff）；覆盖层放大到 192×192（热点 80,80）容纳拖尾。
 - `server.mjs`：新增接管态 `presentTarget`/`releaseTarget` + 8 秒心跳（`ACTIVE_BEAT_MS`）。凡接触目标窗口的调用（`windowCall` 全系动作、`pageText`、`focus`、`show`/`activate`/`window`、`highlight`、`preview`）立即亮高光并弹预览，不再只有坐标/写动作才亮；接管期间心跳续亮，模型思考 20 秒不再熄灭；软空闲清理仅在非接管态兜底。`liveframe` 返回 `active`；用户手动关闭正在接管的预览窗即释放接管态。

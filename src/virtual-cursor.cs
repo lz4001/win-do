@@ -67,6 +67,22 @@ class VirtualCursorApp
     readonly List<Ripple> ripples = new List<Ripple>();
     readonly List<TrailDot> trail = new List<TrailDot>();
     Graphics rg;
+
+    // ===== Codex 风格光标 =====
+    // 素材取自 Codex 安装包 webview.asar 内 browser-agent-cursor 组件引用的 46×48 箭头 PNG（黑底白描边），Codex 以 23×24 显示。
+    const string CODEX_CURSOR_PNG_B64 = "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";
+    const float SPR_TIP_X = 3.5f, SPR_TIP_Y = 3.0f; // 素材箭头尖端（46×48 里的 7,6）按 0.5 缩放后相对图左上角的位置
+    const int SPR_W = 23, SPR_H = 24;
+    const float GLOW1_SIGMA = 3.0f;   // Codex: drop-shadow(0 0 6px accent 90%)
+    const float GLOW2_SIGMA = 7.5f;   // Codex: drop-shadow(0 0 15px accent 48%)
+    const float GLOW1_OPACITY = 0.90f, GLOW2_OPACITY = 0.48f;
+    Bitmap sprCursor, sprGlow1, sprGlow2;
+    int glow1Pad, glow2Pad;
+    double curRot = 0, rotTarget = 0, wobbleStart = -1e9;
+    double lastStepX = double.NaN, lastStepY = double.NaN;
+    double lastMoveX, lastMoveY;
+    double lastRenderAt = 0;
+    bool wasMoving = false;
     IntPtr hwnd = IntPtr.Zero;
 
     volatile bool quit = false;
@@ -322,6 +338,7 @@ class VirtualCursorApp
         double now = clock.Elapsed.TotalMilliseconds;
         double dt = Math.Max(1.0, Math.Min(80.0, now - lastTickAt));
         lastTickAt = now;
+        lastMoveX = curX; lastMoveY = curY;
 
         if (seg != null)
         {
@@ -415,6 +432,60 @@ class VirtualCursorApp
     float TX(double wx, int baseX) { return OX + (float)(wx - baseX); }
     float TY(double wy, int baseY) { return OY + (float)(wy - baseY); }
 
+    // ===== Codex 光标素材与光晕烘焙 =====
+    void EnsureSprites()
+    {
+        if (sprCursor != null) return;
+        byte[] raw = Convert.FromBase64String(CODEX_CURSOR_PNG_B64);
+        Bitmap src;
+        using (System.IO.MemoryStream ms = new System.IO.MemoryStream(raw)) src = new Bitmap(ms);
+        // 缩到 23×24（Codex 显示尺寸），保留 alpha
+        sprCursor = new Bitmap(SPR_W, SPR_H, PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(sprCursor))
+        {
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.DrawImage(src, new Rectangle(0, 0, SPR_W, SPR_H), new Rectangle(0, 0, src.Width, src.Height), GraphicsUnit.Pixel);
+        }
+        src.Dispose();
+        sprGlow1 = BuildGlow(sprCursor, GLOW1_SIGMA, GLOW1_OPACITY, out glow1Pad);
+        sprGlow2 = BuildGlow(sprCursor, GLOW2_SIGMA, GLOW2_OPACITY, out glow2Pad);
+    }
+
+    // 模拟 CSS drop-shadow(0 0 Rpx color)：对剪影 alpha 做高斯模糊再上 accent 色
+    static Bitmap BuildGlow(Bitmap spr, float sigma, float opacity, out int pad)
+    {
+        pad = (int)Math.Ceiling(sigma * 3.2f);
+        int w = spr.Width + pad * 2, h = spr.Height + pad * 2;
+        float[] al = new float[w * h];
+        for (int y = 0; y < spr.Height; y++)
+            for (int x = 0; x < spr.Width; x++)
+                al[(y + pad) * w + (x + pad)] = spr.GetPixel(x, y).A / 255f;
+        int rad = Math.Max(1, (int)Math.Ceiling(sigma * 3f));
+        float[] kern = new float[rad * 2 + 1];
+        float sum = 0;
+        for (int k = -rad; k <= rad; k++) { float v = (float)Math.Exp(-(k * k) / (2f * sigma * sigma)); kern[k + rad] = v; sum += v; }
+        for (int k = 0; k < kern.Length; k++) kern[k] /= sum;
+        float[] tmp = new float[w * h];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                float acc = 0;
+                for (int k = -rad; k <= rad; k++) { int xx = x + k; if (xx >= 0 && xx < w) acc += al[y * w + xx] * kern[k + rad]; }
+                tmp[y * w + x] = acc;
+            }
+        Bitmap bmpOut = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                float acc = 0;
+                for (int k = -rad; k <= rad; k++) { int yy = y + k; if (yy >= 0 && yy < h) acc += tmp[yy * w + x] * kern[k + rad]; }
+                int alpha = ClampA((int)(Math.Min(1f, acc) * opacity * 255f));
+                if (alpha > 0) bmpOut.SetPixel(x, y, Color.FromArgb(alpha, 51, 156, 255));
+            }
+        return bmpOut;
+    }
     void Render(double now)
     {
         int baseX = (int)Math.Round(curX);
@@ -425,79 +496,63 @@ class VirtualCursorApp
 
         rg.Clear(Color.FromArgb(0, 0, 0, 0));
 
-        // --- 残光拖尾：沿轨迹画一条由粗到细、由亮到灭的蓝色光带（外层柔光 + 内层亮芯）---
-        // 与 Codex 电脑操控光标的残光同色系（accent #339cff），停止移动后约 0.55s 自然消散。
-        if (trail.Count > 0)
+        // --- Codex 风格光标：accent 色双层 drop-shadow 光晕 + 黑白箭头素材 + 运动旋转/压扁 + 停下轻晃 ---
+        // 光晕参数照 Codex 组件：drop-shadow(0 0 6px color 90%) drop-shadow(0 0 15px color 48%)，color=主题 accent(#339cff)
+        EnsureSprites();
+        bool moving = seg != null || drag != null;
+        if (moving && !wasMoving) { wobbleStart = -1e9; }
+        if (!moving && wasMoving) { wobbleStart = now; }
+        wasMoving = moving;
+
+        // 移动时朝速度方向旋转（素材静止时箭头指向左上 -135°），停下回正后在 1.41s 内 ±12.5° 衰减轻晃（Codex think 抖动）
+        if (moving)
         {
-            using (Pen outer = new Pen(Color.FromArgb(255, 51, 156, 255)))
-            using (Pen core = new Pen(Color.FromArgb(255, 214, 240, 255)))
+            if (!double.IsNaN(lastStepX))
             {
-                outer.StartCap = LineCap.Round; outer.EndCap = LineCap.Round; outer.LineJoin = LineJoin.Round;
-                core.StartCap = LineCap.Round; core.EndCap = LineCap.Round; core.LineJoin = LineJoin.Round;
-                for (int i = 0; i < trail.Count; i++)
+                double mdx = curX - lastStepX, mdy = curY - lastStepY;
+                if (mdx * mdx + mdy * mdy > 0.01)
                 {
-                    TrailDot d = trail[i];
-                    float age = (float)((now - d.at) / TRAIL_LIFE);
-                    if (age < 0f) age = 0f;
-                    if (age >= 1f) continue;
-                    // 头部（age 小）是一条“光点”；老点只作为细线节点，不再画圆点造成颗粒感
-                    float tx = TX(d.x, baseX), ty = TY(d.y, baseY);
-                    // 相邻点之间的连线：用较新的一端决定线宽/亮度
-                    if (i + 1 < trail.Count)
-                    {
-                        TrailDot e = trail[i + 1];
-                        float ageE = (float)((now - e.at) / TRAIL_LIFE);
-                        if (ageE < 1f)
-                        {
-                            float fade = (float)Math.Pow(1f - ageE, 1.7);
-                            float wOuter = 1.0f + 9.5f * fade;
-                            float ex = TX(e.x, baseX), ey = TY(e.y, baseY);
-                            outer.Width = wOuter;
-                            outer.Color = Color.FromArgb(ClampA((int)(92 * fade * fade * a)), 51, 156, 255);
-                            rg.DrawLine(outer, tx, ty, ex, ey);
-                            float wCore = 0.6f + 3.2f * fade;
-                            core.Width = wCore;
-                            core.Color = Color.FromArgb(ClampA((int)(185 * fade * fade * a)), 214, 240, 255);
-                            rg.DrawLine(core, tx, ty, ex, ey);
-                        }
-                    }
-                    // 头部光点：只给最新的 1~2 个点画亮芯柔光，避免整条尾巴出现“串珠”颗粒
-                    float ageHead = (float)Math.Pow(1f - age, 3.0);
-                    if (i >= trail.Count - 2 && ageHead > 0.02f)
-                    {
-                        float hr = 3.2f * ageHead + 1.2f;
-                        using (SolidBrush hb = new SolidBrush(Color.FromArgb(ClampA((int)(110 * ageHead * a)), 51, 156, 255)))
-                            rg.FillEllipse(hb, tx - hr * 2.1f, ty - hr * 2.1f, hr * 4.2f, hr * 4.2f);
-                        using (SolidBrush cb = new SolidBrush(Color.FromArgb(ClampA((int)(220 * ageHead * a)), 230, 246, 255)))
-                            rg.FillEllipse(cb, tx - hr, ty - hr, hr * 2, hr * 2);
-                    }
+                    double dirDeg = Math.Atan2(mdy, mdx) * 180.0 / Math.PI;
+                    double r = dirDeg + 135.0;
+                    while (r > 180) r -= 360;
+                    while (r < -180) r += 360;
+                    rotTarget = r;
                 }
             }
+            lastStepX = curX; lastStepY = curY;
         }
-
-        // --- breathing glow halo ---
-        bool moving = seg != null || drag != null;
-        float breath = 0.5f + 0.5f * (float)Math.Sin(now * 0.0026);
-        float activeBoost = moving ? 1.15f : 1f;
-        int ga = ClampA((int)((16 + 16 * breath) * a * activeBoost));
-        int gaEdge = ClampA((int)((2 + 3 * breath) * a));
-        float gr = 17f + 1.5f * breath;
-        RectangleF glowRect = new RectangleF(hx + 5f - gr, hy + 14f - gr, gr * 2, gr * 2);
-        using (GraphicsPath gp = new GraphicsPath())
+        else
         {
-            gp.AddEllipse(glowRect);
-            using (PathGradientBrush pgb = new PathGradientBrush(gp))
+            rotTarget = 0; lastStepX = double.NaN; lastStepY = double.NaN;
+        }
+        double rotStep = Math.Min(1.0, Math.Max(1.0, now - lastRenderAt) / 55.0);
+        lastRenderAt = now;
+        curRot += (rotTarget - curRot) * rotStep;
+
+        double wobble = 0;
+        if (!moving && wobbleStart > -1e8)
+        {
+            double wt = (now - wobbleStart) / 1000.0;
+            if (wt < 1.41)
             {
-                pgb.CenterColor = Color.FromArgb(ga, 70, 158, 255);
-                pgb.SurroundColors = new Color[] { Color.FromArgb(gaEdge, 70, 158, 255) };
-                rg.FillPath(pgb, gp);
+                double wr = Math.Min(1.0, wt / 1.41);
+                wobble = 12.5 * Math.Sin(wt / 0.66 * Math.PI * 2) * Math.Sin(wr * Math.PI);
             }
+            else wobbleStart = -1e9;
         }
 
-        // --- click / drag ripple rings ---
-        for (int i = 0; i < ripples.Count; i++)
+        // 运动压扁：速度越快沿运动方向压得越扁（Codex stretch = clamp(1 - speed/5500, .65, 1)）
+        float sx = 1f;
+        if (moving)
         {
-            Ripple r = ripples[i];
+            double spd = Math.Sqrt((curX - lastMoveX) * (curX - lastMoveX) + (curY - lastMoveY) * (curY - lastMoveY)) / Math.Max(1.0, now - lastTickAt) * 1000.0;
+            sx = (float)Math.Max(0.80, Math.Min(1.0, 1.0 - spd / 5500.0 * 0.55));
+        }
+
+        // click / drag ripple rings（保留点击波纹反馈）
+        for (int ri = 0; ri < ripples.Count; ri++)
+        {
+            Ripple r = ripples[ri];
             double ageMs = now - r.start - r.delay;
             if (ageMs < 0 || ageMs > 430) continue;
             double u = ageMs / 430.0;
@@ -513,47 +568,23 @@ class VirtualCursorApp
             }
         }
 
-        // --- translucent blue pointer arrow (compact, crisp silhouette) ---
-        float scale = 1f;
-        double pt = now - pressStart;
-        if (drag != null) scale = 0.88f;
-        else if (pressStart > 0 && pt >= 0 && pt < 60) scale = 1f - 0.12f * (float)(pt / 60.0);
-        else if (pressStart > 0 && pt >= 60 && pt < 150) scale = 0.88f + 0.12f * (float)((pt - 60) / 90.0);
-
-        float[] px = { 0f, 0f, 7.1f, 11.7f, 16.2f, 11.6f, 20.6f };
-        float[] py = { 0f, 27.5f, 21.2f, 31.6f, 29.7f, 19.9f, 19.9f };
-        PointF[] pts = new PointF[px.Length];
-        PointF[] shadow = new PointF[px.Length];
-        for (int i = 0; i < px.Length; i++)
+        // 指针本体（热点在箭头尖端）：光晕两层在下，箭头素材在上
+        GraphicsState saved = rg.Save();
+        rg.TranslateTransform(hx, hy);
+        rg.RotateTransform((float)(curRot + wobble));
+        if (sx < 0.999f) rg.ScaleTransform(sx, 1f);
+        using (ImageAttributes ia = new ImageAttributes())
         {
-            float sx = px[i] * scale, sy = py[i] * scale;
-            pts[i] = new PointF(hx + sx, hy + sy);
-            shadow[i] = new PointF(hx + sx + 1.4f, hy + sy + 2.0f);
+            float[][] cm = new float[][] {
+                new float[]{1,0,0,0,0}, new float[]{0,1,0,0,0}, new float[]{0,0,1,0,0},
+                new float[]{0,0,0, a, 0}, new float[]{0,0,0,0,1} };
+            ia.SetColorMatrix(new ColorMatrix(cm));
+            int anchorL = -(int)Math.Round(SPR_TIP_X), anchorT = -(int)Math.Round(SPR_TIP_Y);
+            if (sprGlow2 != null) rg.DrawImage(sprGlow2, new Rectangle(anchorL - glow2Pad, anchorT - glow2Pad, sprGlow2.Width, sprGlow2.Height), 0, 0, sprGlow2.Width, sprGlow2.Height, GraphicsUnit.Pixel, ia);
+            if (sprGlow1 != null) rg.DrawImage(sprGlow1, new Rectangle(anchorL - glow1Pad, anchorT - glow1Pad, sprGlow1.Width, sprGlow1.Height), 0, 0, sprGlow1.Width, sprGlow1.Height, GraphicsUnit.Pixel, ia);
+            if (sprCursor != null) rg.DrawImage(sprCursor, new Rectangle(anchorL, anchorT, SPR_W, SPR_H), 0, 0, SPR_W, SPR_H, GraphicsUnit.Pixel, ia);
         }
-        using (SolidBrush sb = new SolidBrush(Color.FromArgb(ClampA((int)(58 * a)), 6, 18, 42)))
-            rg.FillPolygon(sb, shadow);
-        using (GraphicsPath arrow = new GraphicsPath())
-        {
-            arrow.AddPolygon(pts);
-            RectangleF fillRect = new RectangleF(hx - 1f, hy - 1f, 24f * scale + 2f, 34f * scale + 2f);
-            using (LinearGradientBrush blue = new LinearGradientBrush(fillRect,
-                Color.FromArgb(ClampA((int)(216 * a)), 126, 205, 255),
-                Color.FromArgb(ClampA((int)(188 * a)), 30, 112, 242), 90f))
-            {
-                rg.FillPath(blue, arrow);
-            }
-            using (Pen op = new Pen(Color.FromArgb(ClampA((int)(228 * a)), 228, 245, 255), 1.55f))
-            {
-                op.LineJoin = LineJoin.Round;
-                rg.DrawPath(op, arrow);
-            }
-            using (Pen inner = new Pen(Color.FromArgb(ClampA((int)(130 * a)), 255, 255, 255), 1.0f))
-            {
-                inner.StartCap = LineCap.Round; inner.EndCap = LineCap.Round;
-                rg.DrawLine(inner, hx + 2.6f * scale, hy + 4.0f * scale, hx + 2.6f * scale, hy + 18.5f * scale);
-            }
-        }
-
+        rg.Restore(saved);
         // Release the Graphics BEFORE GetHbitmap; otherwise GDI+ may hand back an empty DIB.
         rg.Flush(FlushIntention.Sync);
         rg.Dispose();
@@ -602,6 +633,9 @@ class VirtualCursorApp
     {
         try { if (hwnd != IntPtr.Zero) DestroyWindow(hwnd); } catch { }
         try { if (rg != null) rg.Dispose(); } catch { }
+        if (sprCursor != null) sprCursor.Dispose();
+        if (sprGlow1 != null) sprGlow1.Dispose();
+        if (sprGlow2 != null) sprGlow2.Dispose();
         try { bmp.Dispose(); } catch { }
     }
 

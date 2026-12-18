@@ -14,7 +14,7 @@ description: 仅当用户明确要求“操作我的电脑帮我做…”“你�
 ## 组件（轻量说明）
 - `dsh/cua-windows/`：DSH 原生窗口执行器（UIA/截图/后台消息输入，独立拷贝，不读写 DSH 安装目录）。
 - `dsh/animator/`：DSH D3D12 钴蓝高光边框（按需启动，60s 淡出）。
-- `bin/virtual-cursor.exe`：自研虚拟指针（点击穿透、不抢焦点、不移动真实鼠标；窗口接管即出现在窗口中心，只在点击/拖拽时移动到点击点，带蓝色残光拖尾，不自动消失）。
+- `bin/virtual-cursor.exe`：自研虚拟指针（点击穿透、不抢焦点、不移动真实鼠标；窗口接管即出现在窗口中心，只在点击/拖拽时移动到点击点，不自动消失；外观用 Codex 同款黑白箭头素材 + accent 色双层光晕 + 运动旋转/轻晃）。
 - `bin/preview-host.exe`（源码 `src/preview-host.cs`）：统一预览宿主，一个 exe 两种模式：`--mode foreground`（单窗口 DWM 缩略预览，长边 360px，吸附/自由缩放/悬浮菜单）和 `--mode sandbox`（隔离桌面实时画面）。不再使用 PowerShell + Add-Type 现场编译。
 - `server.mjs`（技能根目录）：常驻桥（127.0.0.1:47823，空闲 600s 自退），转给原生执行器并接动画器、虚拟光标与预览宿主；支持 `sequence` 串行批量、策略门 `policy.json`、审计 `%LOCALAPPDATA%\win-do\audit.jsonl`。
 - `bin/winnative.exe`、`bin/winenum.exe`、`bin/sandboxd.exe`（源码在 `src/`）：原生窗口/截图/剪贴板/PrintWindow 辅助与隔离桌面助手。
@@ -65,7 +65,7 @@ $cli = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\
 
 ## 核心流程
 1. `windows` 拿 hwnd；`snapshot {hwnd}` 取 UIA 树和 `snapshotId`，用 `elementId`+`snapshotId` 调 `click`/`invoke`/`setValue`；`STALE_SNAPSHOT` 就重新 snapshot。
-2. 坐标操作：先 `screenshot`/`snapshot` 观察，再 `click {hwnd,x,y}`（窗口物理像素，窗口左上 0,0；`relative:true` 为 0–999 千分比；`space:"image"`+`shotId` 用图像坐标）。虚拟指针：窗口刚接管时出现在窗口中心作基点，只有 `click`/`drag` 才滑到点击点并带蓝色残光；`hover`/`mouseMove`/`scroll`/`invoke`/`setValue` 不动指针，指针也不会自动消失。
+2. 坐标操作：先 `screenshot`/`snapshot` 观察，再 `click {hwnd,x,y}`（窗口物理像素，窗口左上 0,0；`relative:true` 为 0–999 千分比；`space:"image"`+`shotId` 用图像坐标）。虚拟指针：窗口刚接管时出现在窗口中心作基点，只有 `click`/`drag` 才滑到点击点（Codex 同款箭头外观+accent 光晕）；`hover`/`mouseMove`/`scroll`/`invoke`/`setValue` 不动指针，指针也不会自动消失。
 3. 接管即亮高光+预览：任何接触目标窗口的动作（含 `pageText`/`focus`/`screenshot` 及 `show`/`activate`/`window`/`highlight`/`preview`）都会立刻给目标窗口亮钴蓝高光边框并打开预览窗（不论浏览器、控制面板还是其它软件），接管期间每 8 秒心跳续亮，模型思考期间不会熄灭；隔离桌面模式下由预览窗画蓝色高亮边框（`liveframe` 的 `active`）。同一时刻只高亮一个窗口，切换 hwnd 先清旧再亮新；`highlight {off:true}`/`preview {off:true}`/用户关预览窗/桥退出时释放。
 4. 预览窗：默认一个目标只保留一个预览窗，切换窗口原地切源；菜单含最小化/置顶/吸附↔自由缩放/关闭；接管态下不自动清理，非接管态 20s 软空闲兜底清高光并关吸附态预览窗（自由态 120s），桥 600s 退出。`WIN_DO_NO_IDLE=1` 可关闭自动清理（测试用）。
 5. 策略门（`%LOCALAPPDATA%\win-do\policy.json` 改完即生效）：`policy: readonly|quiet|balanced(默认)|full`；L1 系统输入/`mouse` 需 `full` + 对应 `*Allowed` + 显式 `takeover:true`；`appLaunchAllowed/appLaunchAllow` 限制启动；审计只记长度不记文本。
