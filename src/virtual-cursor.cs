@@ -1,4 +1,4 @@
-// win-do virtual cursor: a lightweight click-through layered overlay that glides
+﻿// win-do virtual cursor: a lightweight click-through layered overlay that glides
 // smoothly between screen points without touching the real OS mouse.
 // Pure Win32 layered window + GDI+ raster drawing; no WinForms dependency.
 // Compiled with the in-box .NET Framework csc (C# 5 compatible).
@@ -105,6 +105,21 @@ class VirtualCursorApp
     int nextWait = 25;
     double curX, curY;
     MoveSeg seg = null;
+    // ===== Codex cursor motion（从 codex-computer-use.exe 0x14004f4c1..0x14005264f 逆向移植） =====
+    // 短距离(<=196px)：直 cubic；长距离：起点/终点切线沿固定对角 d=(-0.694658,0.71934) 的三次贝塞尔。
+    // 进度由弹簧 ODE（60Hz 采样成关键帧）驱动：ω=2π/T，ζ=0.9(长)/0.84(短)；另有旋转倾斜与 Y 轴挤压关键帧。
+    const double M_SPLIT = 196.0;
+    const double M_DX = -0.694658, M_DY = 0.71934;
+    const int M_MAXS = 340;
+    double[] mPr = new double[M_MAXS], mAn = new double[M_MAXS], mSc = new double[M_MAXS];
+    double[] mT = new double[M_MAXS];
+    int mN = 0;
+    bool mShort;
+    double mQx0, mQy0, mQx1, mQy1, mQx2, mQy2, mQx3, mQy3;
+    double mUx, mUy;
+    double mStart = -1e9, mDurS = 1.0, mTotalT = 1.0;
+    double curRot = 0.0, curScaleY = 1.0;
+    double pressAnimT = -1e9;
     DragSeg drag = null;
 
     public VirtualCursorApp(bool allowCapture)
@@ -274,23 +289,153 @@ class VirtualCursorApp
             return;
         }
 
-        // Distance-adaptive duration: visible glide, capped tight so clicks stay snappy.
-        double dur = Math.Max(90.0, Math.Min(220.0, 75.0 + dist * 0.13));
-        double ux = dx / dist, uy = dy / dist;
-        double px = -uy, py = ux; // perpendicular
-        double bow = Math.Min(18.0, Math.Max(1.5, dist * 0.032)) * bowSign;
-        bowSign = -bowSign;
         MoveSeg s = new MoveSeg();
         s.x0 = curX; s.y0 = curY; s.x1 = x; s.y1 = y;
-        s.cx1 = curX + dx * 0.30 + px * bow;
-        s.cy1 = curY + dy * 0.30 + py * bow;
-        s.cx2 = curX + dx * 0.70 + px * bow;
-        s.cy2 = curY + dy * 0.70 + py * bow;
-        s.start = now; s.dur = dur; s.id = id;
+        s.start = now; s.id = id;
         s.kind = kind; s.count = count; s.holdMs = holdMs;
         s.dragX = toX; s.dragY = toY; s.dragDur = dragDur;
+        BuildCodexMotion(curX, curY, x, y, now);
         seg = s;
         EnsureShown(now);
+    }
+
+    static double Clamp01(double v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+
+    double BezX(double t) { double m = 1 - t; return m * m * m * mQx0 + 3 * m * m * t * mQx1 + 3 * m * t * t * mQx2 + t * t * t * mQx3; }
+    double BezY(double t) { double m = 1 - t; return m * m * m * mQy0 + 3 * m * m * t * mQy1 + 3 * m * t * t * mQy2 + t * t * t * mQy3; }
+    double dBx(double t) { double m = 1 - t; return 3 * m * m * (mQx1 - mQx0) + 6 * m * t * (mQx2 - mQx1) + 3 * t * t * (mQx3 - mQx2); }
+    double dBy(double t) { double m = 1 - t; return 3 * m * m * (mQy1 - mQy0) + 6 * m * t * (mQy2 - mQy1) + 3 * t * t * (mQy3 - mQy2); }
+
+    // Codex 0x140059637：方向向量 → 光标姿态角（以对角 d=(-0.694658,0.71934) 为 0 的逆时针偏角，单位度）
+    static double TiltDeg(double nx, double ny)
+    {
+        double len = Math.Sqrt(nx * nx + ny * ny);
+        if (len < 0.001) return 0;
+        nx /= len; ny /= len;
+        return Math.Atan2(-ny, nx) * 180.0 / Math.PI + 134.0;
+    }
+
+    double TiltAt(double p)
+    {
+        double pc = Clamp01(p);
+        if (mShort)
+        {
+            // 短路径：基础项按方向角，叠加振幅 clamp(0.75*dx+0.62*dy,-1,1)*76 * 包络 min(t/0.22,1)*pow(1-t,0.62)
+            double baseAng = TiltDeg(mUx, mUy);
+            double amp = Math.Max(-1.0, Math.Min(1.0, 0.75 * mUx + 0.62 * mUy)) * 76.0;
+            double env = Math.Min(pc / 0.22, 1.0) * Math.Pow(Math.Max(0.0, 1.0 - pc), 0.62);
+            env = Clamp01(env);
+            // 以 (baseAng, baseAng+amp) 为摆幅并随包络回零，保证静止姿态始终是标准箭头
+            return (baseAng * 0.25 + amp) * env;
+        }
+        double tx = dBx(pc), ty = dBy(pc);
+        double len = Math.Sqrt(tx * tx + ty * ty);
+        if (len < 1e-9) return 0;
+        double nx = tx / len, ny = ty / len;
+        // 进度进入最后 1% 时，把切线方向按 w^3 渐变回固定的对角 d（Codex 0x140058e76..0x140058f57）
+        double w = Clamp01((pc - 0.99) / 0.01);
+        double k = w * w * w;
+        nx = nx * (1 - k) + M_DX * k;
+        ny = ny * (1 - k) + M_DY * k;
+        return TiltDeg(nx, ny);
+    }
+
+    // 0x14004f4c1 entry：构造路径 + 弹簧进度/旋转/挤压关键帧（60Hz）
+    void BuildCodexMotion(double x0, double y0, double x1, double y1, double nowMs)
+    {
+        mStart = nowMs;
+        double dx = x1 - x0, dy = y1 - y0;
+        double dist = Math.Sqrt(dx * dx + dy * dy);
+        if (dist < 1e-6) dist = 1e-6;
+        mUx = dx / dist; mUy = dy / dist;
+        mQx0 = x0; mQy0 = y0; mQx3 = x1; mQy3 = y1;
+        double T;
+        if (dist <= M_SPLIT)
+        {
+            mShort = true;
+            // 直 cubic：P1 = C + (T-C)/3, P2 = C + 2(T-C)/3
+            mQx1 = x0 + dx / 3.0; mQy1 = y0 + dy / 3.0;
+            mQx2 = x0 + dx * 2.0 / 3.0; mQy2 = y0 + dy * 2.0 / 3.0;
+            T = 0.24; // Codex 短路径 PathState: 0.24 / 0.84 / 12.0
+        }
+        else
+        {
+            mShort = false;
+            // 长路径：L=clamp(0.419603*d,48,640), M=clamp(0.15*d,48,640)
+            // P1 = C + L*d_dir, P2 = T - M*d_dir, d_dir=(-0.694658,0.71934)
+            double L = Math.Min(640.0, Math.Max(48.0, 0.419603 * dist));
+            double M = Math.Min(640.0, Math.Max(48.0, 0.15 * dist));
+            mQx1 = x0 + M_DX * L; mQy1 = y0 + M_DY * L;
+            mQx2 = x1 - M_DX * M; mQy2 = y1 - M_DY * M;
+            // 0x1400586d5 路径统计（24 段折线弧长/转角）→ 0x140050423 时长公式
+            double arc = 0, turn = 0, maxTurn = 0, px = x0, py = y0, pdeg = 0; bool hasAng = false;
+            for (int i = 1; i <= 24; i++)
+            {
+                double t = i / 24.0; double qx = BezX(t), qy = BezY(t);
+                double sx = qx - px, sy = qy - py; arc += Math.Sqrt(sx * sx + sy * sy);
+                double dg = Math.Atan2(sy, sx) * 180.0 / Math.PI;
+                if (hasAng)
+                {
+                    double da = dg - pdeg; while (da > 180) da -= 360; while (da < -180) da += 360;
+                    double ad = Math.Abs(da); turn += ad; if (ad > maxTurn) maxTurn = ad;
+                }
+                hasAng = true; pdeg = dg; px = qx; py = qy;
+            }
+            double turnRad = turn * Math.PI / 180.0;
+            double x0c = Clamp01((arc - 180.0) / 760.0);
+            double t1 = Clamp01((arc / dist - 1.0) / 0.55);
+            double t2 = Clamp01(turnRad / 4.39823);
+            double t3 = Clamp01(maxTurn / 1.25);
+            T = 0.9 * (0.04 + 0.28 * x0c + 0.42 * t1 + 0.38 * t2 + 0.20 * t3);
+            T = Math.Max(0.12, Math.Min(2.2, T));
+        }
+        double zeta = mShort ? 0.84 : 0.90;
+        double eps = mShort ? 12.0 : 0.01;
+
+        // 弹簧 ODE 积分（0x1400507da..0x140050956）：
+        // ω=2π/T, 2ζω=2ζω, v += (ω²(1-p) - 2ζω·v)*dt; p += v*dt; dt=1/60
+        double w = 2.0 * Math.PI / T, twoD = 2.0 * zeta * w;
+        double dt = 1.0 / 60.0;
+        double p = 0, v = 0, tt = 0;
+        mN = 0;
+        // sample 0 (t=0, p=0, angle=TiltAt(0), scale=1)
+        double prevA = TiltAt(0);
+        mT[0] = 0; mPr[0] = 0; mAn[0] = prevA; mSc[0] = 1.0; mN = 1;
+        for (int k = 1; k < M_MAXS; k++)
+        {
+            double ax = w * w * (1.0 - p) - twoD * v;
+            v += ax * dt;
+            p += v * dt;
+            tt += dt;
+            bool done = false;
+            if ((Math.Abs(v) <= eps && p >= 0.999) || tt >= 5.0) { p = 1.0; v = 0.0; done = true; }
+            double pc = Clamp01(p);
+            // 挤压：s = 1 / (1 + 1.5*min(1, |(vx+vy)*0.5|/3000))，其中 (vx,vy)=dPos/dp * dp/dt
+            double vx = dBx(pc) * v, vy = dBy(pc) * v;
+            double sq = 1.0 / (1.0 + 1.5 * Math.Min(1.0, Math.Abs((vx + vy) * 0.5) / 3000.0));
+            double ang = TiltAt(pc);
+            // unwrap：相邻角差回绕到 [-180,180) 再累加（0x1400512dc 附近）
+            double rel = ang - prevA; while (rel > 180) rel -= 360; while (rel < -180) rel += 360;
+            ang = prevA + rel; prevA = ang;
+            mT[mN] = tt; mPr[mN] = pc; mAn[mN] = ang; mSc[mN] = sq; mN++;
+            if (done) break;
+        }
+        mTotalT = tt; mDurS = Math.Max(tt, 0.001);
+    }
+
+    void SampleMotion(double tau, out double p, out double ang, out double sc)
+    {
+        if (mN <= 0) { p = 1; ang = 0; sc = 1; return; }
+        if (tau <= 0) { p = mPr[0]; ang = mAn[0]; sc = mSc[0]; return; }
+        if (tau >= 1) { p = mPr[mN - 1]; ang = mAn[mN - 1]; sc = mSc[mN - 1]; return; }
+        double t = tau * mTotalT;
+        int lo = 0, hi = mN - 1;
+        while (lo + 1 < hi) { int mid = (lo + hi) / 2; if (mT[mid] <= t) lo = mid; else hi = mid; }
+        double span = mT[hi] - mT[lo];
+        double f = span > 1e-9 ? (t - mT[lo]) / span : 1.0;
+        p = mPr[lo] + (mPr[hi] - mPr[lo]) * f;
+        ang = mAn[lo] + (mAn[hi] - mAn[lo]) * f;
+        sc = mSc[lo] + (mSc[hi] - mSc[lo]) * f;
     }
 
     void EnsureShown(double now)
@@ -312,6 +457,7 @@ class VirtualCursorApp
     void FireGesture(string kind, int count, double holdMs, double dragDur, double toX, double toY, double now)
     {
         pressStart = now;
+        if (kind == "click" || kind == "press") pressAnimT = now;
         if (kind == "click")
         {
             int n = Math.Min(3, count);
@@ -348,14 +494,17 @@ class VirtualCursorApp
 
         if (seg != null)
         {
-            double u = Math.Max(0, Math.Min(1, (now - seg.start) / seg.dur));
-            double s = u * u * (3 - 2 * u);
-            curX = Cubic(seg.x0, seg.cx1, seg.cx2, seg.x1, s);
-            curY = Cubic(seg.y0, seg.cy1, seg.cy2, seg.y1, s);
+            double el = (now - mStart) / 1000.0;
+            double tau = Math.Max(0.0, Math.Min(1.0, el / mDurS));
+            double p, ang, sc;
+            SampleMotion(tau, out p, out ang, out sc);
+            curX = Cubic(mQx0, mQx1, mQx2, mQx3, p);
+            curY = Cubic(mQy0, mQy1, mQy2, mQy3, p);
+            curRot = ang; curScaleY = sc;
             SampleTrail(now);
-            if (u >= 1.0)
+            if (tau >= 1.0)
             {
-                curX = seg.x1; curY = seg.y1;
+                curX = seg.x1; curY = seg.y1; curRot = 0.0; curScaleY = 1.0;
                 MoveSeg done = seg; seg = null;
                 FireGesture(done.kind, done.count, done.holdMs, done.dragDur, done.dragX, done.dragY, now);
                 if (done.id >= 0)
@@ -371,9 +520,11 @@ class VirtualCursorApp
             double s = u * u * (3 - 2 * u);
             curX = drag.x0 + (drag.x1 - drag.x0) * s;
             curY = drag.y0 + (drag.y1 - drag.y0) * s;
+            curRot = 0.0; curScaleY = 1.0;
             SampleTrail(now);
             if (u >= 1.0) drag = null;
         }
+        if (pressAnimT > 0 && now - pressAnimT > 600) pressAnimT = -1e9;
 
         // prune transient effects
         for (int i = ripples.Count - 1; i >= 0; i--)
@@ -404,7 +555,7 @@ class VirtualCursorApp
         }
 
         bool active = seg != null || drag != null || ripples.Count > 0 || trail.Count > 0 ||
-                      (pressStart > 0 && now - pressStart < 230) || alpha < 1f || !wantVisible;
+                      (pressStart > 0 && now - pressStart < 230) || (pressAnimT > 0 && now - pressAnimT < 500) || alpha < 1f || !wantVisible;
         nextWait = active ? 8 : 35;
     }
 
@@ -429,6 +580,8 @@ class VirtualCursorApp
         seg = null; drag = null;
         ripples.Clear(); trail.Clear();
         pressStart = -1e9;
+        pressAnimT = -1e9;
+        curRot = 0.0; curScaleY = 1.0;
         forceHidden = false;
         lastPointAt = -1e9;
     }
@@ -532,10 +685,20 @@ class VirtualCursorApp
 
         EnsureSprites();
 
-        // 指针本体：固定朝向不旋转不缩放（用户要求朝一个方向），热点在设计盒原点；
-        // 只画 Codex 的两层：fog（#339cff alpha0.5 高斯模糊）在下，矢量箭头（深黑填充+白80%描边）在上。
+        // 指针本体：Codex 两层 fog + 矢量箭头；按 motion 关键帧做旋转倾斜(curRot) + Y 轴挤压(curScaleY)，
+        // 另叠加按压脉冲（pressed state：按下时缩到 0.86 并在 ~0.3s 内弹回）。旋转/缩放围绕 18px 设计盒中心。
+        double pressS = 1.0;
+        if (pressAnimT > 0)
+        {
+            double pp = (now - pressAnimT) / 1000.0;
+            if (pp >= 0 && pp < 0.36) pressS = 1.0 - 0.14 * Math.Sin(Math.PI * pp / 0.36);
+        }
         GraphicsState saved = rg.Save();
-        rg.TranslateTransform(hx, hy);
+        float pivX = ART_BOX * 0.5f, pivY = ART_BOX * 0.5f;
+        rg.TranslateTransform(hx + pivX, hy + pivY);
+        rg.RotateTransform((float)curRot);
+        rg.ScaleTransform((float)pressS, (float)(pressS * curScaleY));
+        rg.TranslateTransform(-pivX, -pivY);
         using (ImageAttributes ia = new ImageAttributes())
         {
             float[][] cm = new float[][] {

@@ -2,6 +2,13 @@
 
 ## 未发布（累积中，发版时统一升 VERSION）
 
+### 虚拟指针：Codex 动态运动 1:1 移植（motion.rs）
+- 从 `codex-computer-use.exe` 0x14004f4c1..0x14005264f 逆向出完整动态：短距离(<=196px)直 cubic + 长距离(>196px) 以固定对角 d=(-0.694658,0.71934) 为两端切线的三次贝塞尔（L=clamp(0.419603*d,48,640), M=clamp(0.15*d,48,640)）。
+- 进度改用原版弹簧 ODE：ω=2π/T（短 T=0.24/ζ=0.84/ε=12；长 T=clamp(0.12,2.2,0.9*(0.04+0.28*x0+0.42*t1+0.38*t2+0.20*t3))、ζ=0.9/ε=0.01），60Hz 采样成 Progress/Rotation/Scale 关键帧后按时间线性插值；含 0.5px snap。
+- 旋转倾斜：短路径 amp=clamp(0.75*dx+0.62*dy,-1,1)*76、包络 min(t/0.22,1)*pow(1-t,0.62)；长路径按切线方向 TiltDeg 并在最后 1% 用 w³ 渐回对角；角度 unwrap 到 [-180,180)。
+- 挤压：s=1/(1+1.5*min(1,|(vx+vy)*0.5|/3000))，作为 Vector3(1,s,1) 的 Y 轴缩放，围绕 18px 设计盒中心先缩放后旋转。
+- 点击触发 pressed 状态脉冲（按下缩到 0.86，~0.36s 弹回）；CSS 旧的自定义贝塞尔滑行/领结运动已替换。
+
 ### 虚拟指针：按 Codex 原生矢量/绘制参数复刻（1:1）
 - 逆向 `codex-computer-use.exe` 拿到真正的光标绘制逻辑：Direct2D 矢量 13 点闭合多边形（归一化坐标），18 逻辑px 盒、画布 126 逻辑px、盒原点偏移 58.5、按 dpi/96 缩放；FillGeometry 填充 RGB(0.03,0.03,0.03) 不透明，DrawGeometry 描边白色 alpha 0.8、线宽 2×scale；fog 画笔颜色是二进制里唯一硬编码主题色 #339cff、alpha 0.5，高斯模糊半径 16 逻辑px（create cursor fog bitmap/blur effect/blur radius/get fog blur output/draw cursor fog）。
 - `virtual-cursor.cs` 去掉内嵌 PNG 与自加的 CSS 双层光晕/三层拖尾/点击波纹：13 点矢量 4× 超采样光栅化（深黑填充 + 白80%描边），18px 原始尺寸 1:1 显示，热点对准设计盒原点；fog＝剪影高斯模糊 #339cff α0.5 σ16。
