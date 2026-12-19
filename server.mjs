@@ -10,6 +10,8 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { snapshotLines, extractSnapshotMeta, linesDiff, normalizeHwnd } from './lib/pure.mjs';
+import { classifyAction, readonlyAllowed } from './lib/policy.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.WIN_DO_PORT || 47823);
@@ -34,13 +36,46 @@ const PID_FILE = path.join(os.tmpdir(), 'windo_dsh.pid');
 const LOG_FILE = path.join(os.tmpdir(), 'win-do.log');
 
 fs.mkdirSync(SHOT_DIR, { recursive: true });
-try { fs.writeFileSync(LOG_FILE, ''); } catch {}
-
+// 启动时保留上一轮日志为 win-do.log.prev，再开新文件；运行中写缓冲批量落盘并按 1MB 轮转
+try {
+  if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > 0) {
+    const prev = LOG_FILE + '.prev';
+    try { fs.rmSync(prev, { force: true }); } catch {}
+    fs.renameSync(LOG_FILE, prev);
+  }
+  fs.writeFileSync(LOG_FILE, '');
+} catch {}
+const LOG_MAX_BYTES = 1024 * 1024;
+let logBuf = [];
+let logBufBytes = 0;
+let logFlushTimer = null;
+function flushLog() {
+  if (logFlushTimer) { clearTimeout(logFlushTimer); logFlushTimer = null; }
+  if (!logBuf.length) return;
+  const chunk = logBuf.join('');
+  logBuf = [];
+  logBufBytes = 0;
+  try {
+    try {
+      const st = fs.statSync(LOG_FILE);
+      if (st.size + chunk.length > LOG_MAX_BYTES) {
+        const prev = LOG_FILE + '.prev';
+        try { fs.rmSync(prev, { force: true }); } catch {}
+        fs.renameSync(LOG_FILE, prev);
+      }
+    } catch {}
+    fs.appendFileSync(LOG_FILE, chunk);
+  } catch {}
+}
 function log(...args) {
   const line = `${new Date().toISOString()} ${args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ')}\n`;
-  try { fs.appendFileSync(LOG_FILE, line); } catch {}
+  logBuf.push(line);
+  logBufBytes += line.length;
+  if (logBufBytes >= 8192) flushLog();
+  else if (!logFlushTimer) { logFlushTimer = setTimeout(flushLog, 200); if (logFlushTimer.unref) logFlushTimer.unref(); }
   try { process.stderr.write(line); } catch {}
 }
+process.on('exit', () => { try { flushLog(); } catch {} });
 
 // ---------------------------------------------------------------------------
 // DSH CUA Windows helper client (JSONL over its private named pipe)
@@ -637,6 +672,9 @@ class PreviewManager {
   cleanupIdle(now, attachedMs, detachedMs) {
     const e = this.entry;
     if (!e) return;
+    // 刚活跃过（取最小阈值 attachedMs 内）不可能超时，也无需同步读状态文件；只在静默期降频检查
+    const nearIdle = now - (e.lastTouch || 0) > Math.min(5000, attachedMs);
+    if (!nearIdle) return;
     let detached = false;
     try {
       const st = JSON.parse(fs.readFileSync(e.statusFile, 'utf8'));
@@ -948,22 +986,6 @@ function storeLimited(map, key, value, max = 24) {
     if (map === shotStore && old && old.path) { try { fs.unlinkSync(old.path); } catch {} }
   }
 }
-function snapshotLines(tree) {
-  return String(tree || '').split(/\r?\n/).filter(l => l.trim().length > 0);
-}
-function extractSnapshotMeta(line) {
-  const m = /^(\s*)-\s*\[([^\]]+)\]\s*([^\s"]+)?\s*(.*)$/.exec(line);
-  const indent = m ? m[1].length : 0;
-  const rawId = m ? m[2] : '';
-  const controlType = m && m[3] ? m[3] : '';
-  let name = '';
-  const nq = /"((?:[^"\\]|\\.)*)"/.exec(line);
-  if (nq) name = nq[1].replace(/\\"/g, '"');
-  let automationId = '';
-  const am = /automationId="((?:[^"\\]|\\.)*)"/.exec(line);
-  if (am) automationId = am[1].replace(/\\"/g, '"');
-  return { indent, rawId, controlType, name, automationId };
-}
 function elementQueryFromSnapshot(snapshotId, label) {
   const snap = snapshotStore.get(String(snapshotId || ''));
   if (!snap) throw fail('stale_snapshot', 'snapId/snapshotId is unknown or expired; take a fresh snapshot');
@@ -973,28 +995,6 @@ function elementQueryFromSnapshot(snapshotId, label) {
   const q = m.name || m.automationId;
   if (!q) throw fail('invalid_argument', 'element at label has no Name or AutomationId');
   return q;
-}
-
-function linesDiff(prevLines, curLines) {
-  const keyOf = (l) => { const m = /^(\s*)-\s*\[([^\]]+)\]/.exec(l); return m ? m[2] : ''; };
-  const prevBy = new Map(prevLines.map(l => [keyOf(l), l]));
-  const curBy = new Map(curLines.map(l => [keyOf(l), l]));
-  const added = [], removed = [], changed = [];
-  for (const [k, l] of curBy) {
-    if (!k) continue;
-    if (!prevBy.has(k)) added.push(l.trim());
-    else if (prevBy.get(k) !== l) changed.push({ before: prevBy.get(k).trim(), after: l.trim() });
-  }
-  for (const [k, l] of prevBy) if (k && !curBy.has(k)) removed.push(l.trim());
-  return { added, removed, changed };
-}
-
-function normalizeHwnd(v) {
-  if (v === undefined || v === null || v === '') return '';
-  if (typeof v === 'number') return String(Math.trunc(v));
-  const s = String(v).trim();
-  if (/^0x[0-9a-f]+$/i.test(s)) return String(parseInt(s, 16));
-  return s;
 }
 
 async function enumerateWindows(force = false) {
@@ -2040,47 +2040,7 @@ async function handleActionInner(args) {
 //   L2 foreground flash: activate/show
 //   L1 system input: useSystemInput:true, takeover:true, mouse down/up (requires policy=full + switches)
 // ---------------------------------------------------------------------------
-// 单一策略表：action -> 级别/门；未列出的动作默认 L3 后台。
-// readonly 放行规则由同一张表推导（见 readonlyAllowed），避免多处口径漂移。
-const ACTION_POLICY = {
-  windows: { level: 4, door: 'silent' },
-  monitors: { level: 4, door: 'silent' },
-  status: { level: 4, door: 'silent' },
-  snapshot: { level: 4, door: 'silent' },
-  screenshot: { level: 4, door: 'silent' },
-  liveframe: { level: 4, door: 'silent' },
-  get: { level: 4, door: 'silent' },
-  wait: { level: 4, door: 'silent' },
-  preview: { level: 4, door: 'silent' },
-  highlight: { level: 4, door: 'silent' },
-  apps: { level: 4, door: 'silent' },
-  handoff: { level: 4, door: 'silent' },
-  sequence: { level: 4, door: 'silent' },
-  clipboard: { level: 4, door: 'silent' },
-  activate: { level: 2, door: 'foreground-flash' },
-  show: { level: 2, door: 'foreground-flash' },
-};
-function readonlyAllowed(action, args) {
-  if (action === 'window') return String(args && args.op) === 'get';
-  if (action === 'clipboard') {
-    const op = String((args && args.op) || 'read').toLowerCase();
-    return op === 'read' || op === 'get';
-  }
-  const spec = ACTION_POLICY[action];
-  return !!(spec && spec.level === 4);
-}
-function classifyAction(action, args) {
-  if (action === 'mouse') return { level: 1, door: 'takeover' };
-  if (args && (args.useSystemInput === true || args.takeover === true)) return { level: 1, door: 'takeover' };
-  if (action === 'window') {
-    return String((args && args.op) || '').toLowerCase() === 'get'
-      ? { level: 4, door: 'silent' }
-      : { level: 3, door: 'background' };
-  }
-  const spec = ACTION_POLICY[action];
-  if (spec) return { level: spec.level, door: spec.door };
-  return { level: 3, door: 'background' };
-}
+// 策略表与分级/只读放行判定统一在 lib/policy.mjs（单一真源，可单测）。
 function auditArgs(args) {
   const out = {};
   if (!args || typeof args !== 'object') return out;
@@ -2151,6 +2111,7 @@ async function shutdown(reason) {
   try { await helper.close(); } catch {}
   try { server && server.close(); } catch {}
   try { fs.unlinkSync(PID_FILE); } catch {}
+  try { flushLog(); } catch {}
   setTimeout(() => process.exit(0), 50);
 }
 

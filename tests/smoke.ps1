@@ -50,7 +50,7 @@ function Cleanup {
 }
 
 if (-not (Test-Path $sdExe)) { Fail 'missing bin\sandboxd.exe' }
-foreach ($f in @('SKILL.md','README.md','server.mjs','LICENSE','VERSION','src\preview-host.cs','src\sandboxd.cs','bin\preview-host.exe','bin\wscall.exe','bin\winnative.exe','bin\winenum.exe','bin\virtual-cursor.exe','recipes\index.json','references\actions.md')) {
+foreach ($f in @('SKILL.md','README.md','server.mjs','lib\pure.mjs','lib\policy.mjs','LICENSE','VERSION','src\preview-host.cs','src\sandboxd.cs','bin\preview-host.exe','bin\wscall.exe','bin\winnative.exe','bin\winenum.exe','bin\virtual-cursor.exe','recipes\index.json','references\actions.md','tests\unit.mjs')) {
   if (-not (Test-Path (Join-Path $root $f))) { Fail "missing $f" }
 }
 Pass 'required files present'
@@ -66,6 +66,9 @@ if ($node) {
     if ($LASTEXITCODE -ne 0) { Fail "$js syntax check failed" }
   }
   Pass 'node syntax ok (server/browser-run/workflows)'
+  & node (Join-Path $root 'tests\unit.mjs') 2>$null
+  if ($LASTEXITCODE -ne 0) { Fail 'tests/unit.mjs failed' }
+  Pass 'unit tests ok (pure/policy)'
 }
 
 if (ListenCount -gt 0 -or (PreviewHostCount -gt 0)) { Fail 'port 47824 or preview-host is busy; finish existing sandbox session first' }

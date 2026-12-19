@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 - 2026-12-19
+
+### 结构与资源收尾
+- `server.mjs` 拆出纯函数 `lib/pure.mjs`（快照解析/diff/hwnd 规范化）与策略单一真源 `lib/policy.mjs`（`ACTION_POLICY`/`classifyAction`/`readonlyAllowed`），行为不变。
+- 新增 `tests/unit.mjs`（6 组纯函数/策略单测）并接入 `tests/smoke.ps1`。
+- 日志改为 8KB/200ms 缓冲批量落盘，按 1MB 轮转 `.prev`，启动时保留上一轮为 `win-do.log.prev`，shutdown/exit 强制 flush。
+- 预览窗空闲清理仅在静默超过 5s 时才同步读状态文件，活跃期零读取。
+- 新增 `build.ps1`：一条命令用系统自带 csc 重编译全部 6 个原生 exe。
 
 ### 工程化优化（对外协议/参数/返回字段与触发规则不变）
 - 策略判定收口为单一 `ACTION_POLICY` 表（`classifyAction` / `readonlyAllowed` 共用），删除 clipboard 冗余三元分支（readonly 行为保持：仅放行 read/get）；校验类错误统一走 `fail(code, msg)`，补齐 invalid_argument / window_unavailable / unreachable 错误码。
