@@ -8,6 +8,7 @@ description: 仅当用户明确要求“操作我的电脑帮我做…”“你�
 ## 触发范围（严格，优先级最高）
 - **只在用户明确要求对本机界面动手时使用**：如“操作我的电脑帮我做…”“你来直接帮我干…”“帮我打开/点击/输入/截图/操控某个本机窗口、软件或桌面”。
 - **不要在下列情况使用**：普通搜索、查询、问答、写作、数据处理等已有专用 API/连接器/内置工具能完成的任务（如知乎搜索/热榜、GitHub、地图、金融数据等），即使提到网站或应用也优先走对应接口；更不要因此开浏览器或拉预览窗。
+- **默认路线**：本机 Windows 桌面/窗口/浏览器操控优先且默认用本技能（win-do）：浏览器默认操作用户本机 Edge 的**正常窗口模式**；不要改用 `gcu`/`omni_device_use`、豆包内置浏览器或浏览器远程调试端口替代；任务收尾按「收尾纪律」`--stop` 清理。
 - **互斥范围**：本技能只服务**本机 Windows 应用窗口与用户本机 Edge**。豆包内置浏览器（`bib`）、云端/内置浏览器自动化、`computer-use`/`omni_device_use` 等其他技能的任务**不归本技能**，命中时直接改用对应技能。
 - **浏览器边界**：仅当用户明确指定“用我的 Edge 打开/操作”或任务本身要求操作本机 Edge 窗口（如淘宝配方）时才操作 Edge；纯查询类任务交给专用 API/连接器，不用本技能。
 
@@ -78,7 +79,7 @@ $cli = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\
 - 观察：`windows`、`monitors`、`snapshot`、`screenshot`、`get`、`wait`、`status`、`pageText`（页面正文文字）
 - 操作：`click`、`hover`/`mouseMove`、`drag`、`scroll`、`type`/`typeText`、`key`/`pressKey`、`paste`、`invoke`、`setValue`、`focus`、`window`、`show`/`activate`、`openUrl`、`launch`、`clipboard`、`mouse`、`handoff`
 - 桥/预览：`preview`（`hwnd/on/off`）、`highlight`（`hwnd` 或 `off:true`）、`sequence`、`actions`
-- 动态浮层/自定义控件：常态走后台点击不减速；同一招最多一次，失败按 Esc 恢复，兜底 `Tab/方向键/Enter` → 短闪前台输入（`typeText`/`scroll`/`pressKey`）→ 立即确认页面状态；成功可复用流程写成配方。
+- 动态浮层/自定义控件：常态走后台点击不减速；同一招最多一次，失败按 Esc 恢复，兜底 `Tab/方向键/Enter` → 短闪前台输入（`typeText`/`pressKey`，`scroll` 除外）→ 立即确认页面状态；成功可复用流程写成配方。
 
 ## 防踩坑
 - `OBSERVATION_REQUIRED`：坐标动作前先 `snapshot`/`screenshot`。
@@ -86,7 +87,8 @@ $cli = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\
 - **提速**：验证标题/价格/列表/计数等文字信息优先 `pageText`，不要每步都 `screenshot` 再靠视觉识别；必须看图时才截图，`maxWidth` 用 1000 左右（或 `region` 只截要看的区域）。同批动作尽量用 `sequence` 一次发完，少来回。
 - **前台归还**：所有动作结束都会把前台还给「操作前用户正在用的窗口」，并有 4.2 秒延迟守卫兜晚到的抢前台；细节见 `references/actions.md` 的「前台归还」。
 - `USER_ACTIVE`：检测到用户真实键鼠输入约 10s 内不要用 systemInput 硬抢，等用户停手。
-- 键盘/滚动/粘贴可能短闪目标窗口约 0.45s 后恢复原前台；鼠标点击默认纯后台消息。`scroll` 不要传 `useSystemInput:false`（会断开 helper），优先用 UIA ScrollItem 或一次多滚几行。
+- 键盘/粘贴可能短闪目标窗口约 0.45s 后恢复原前台；鼠标点击默认纯后台消息；`scroll` 走 `winnative bgscroll` 后台 PostMessage，**任何时候都不闪前台、不动真实鼠标**（除非前台本来就是目标窗口，也照走后台消息）。
+- **总原则：不抢占用户鼠标和前台**。需要独立桌面干活时用隔离桌面模式；虚拟指针是点击穿透覆盖层，不移动系统鼠标；除用户明确要求或前台本就是目标窗口外，不激活窗口、不切前台。
 - 虚拟指针在接管窗口时即出现，`click`/`drag`/`hover`/`mouseMove`/`scroll` 都会带动画移动（点击/滚动附带光圈反馈，点击在移动动画完成后执行）；`invoke`/`setValue`/`typeText` 等非坐标动作保持指针位置不动。窗口移动/缩放后指针按窗口内相对位置跟随并限制在窗口范围内；目标窗口关闭或最小化时自动隐藏。指针/高光/预览语义详见 `references/actions.md` 的「虚拟指针与接管高光」。
 - UWP/WinUI 后台鼠标支持有限；最小化窗口 `isOnScreen:false`，先 `show` 再用。全屏视频/独占全屏会盖住边框与指针，属系统行为，不要抢前台。
 - **收尾纪律**：先关自己开的临时 Edge 窗口/标签、恢复剪贴板、删临时截图与脚本、还原窗口；**最后** `& $cli --stop`；之后不要再调 `wscall.exe` 动作，复查只用 PowerShell（`Get-NetTCPConnection -LocalPort 47823`、`Get-CimInstance Win32_Process`）；确认无 `node`/`dsh-cua-windows`/`dsh-cua-animator`/`virtual-cursor`/`winnative`/`winenum`/`preview-host` 残留、47823 无 LISTENING。
