@@ -198,9 +198,18 @@ class VirtualCursorApp
     // 当前帧 12 参 pose（Swift Cursor.pose），由 Step 按 Swift 公式生成
     double poseBaseRot = 0.0, poseTilt = 0.0, poseAxis = 0.0;
     double poseScaleX = 1.0, poseScaleY = 1.0, posePivotX = 0.5;
-    double proportionalScale = 1.0; // Cursor+96：按压 1.0→0.7，松开 0.7→1.0
-    SpringScalar propScaleSpring = new SpringScalar(0.5500150997882477, 0.8250420864685901, 1.0, 1.0); // 0x1434808C8/8D8
+    double proportionalScale = 1.0; // 按压缩放：1.0→PRESS_SCALE→1.0（官方 1.0→0.7 太软太慢，看不清，改为更干脆的轻微下压）
+    SpringScalar propScaleSpring = new SpringScalar(0.18, 0.72, 1.0, 1.0);
     double pressEndAt = -1e9;
+    // 点击/滚动反馈：箭头轻微缩小 + fog 光晕略放大 + 单圈落点扩散涟漪
+    const double PRESS_SCALE = 0.91;
+    const double PRESS_HOLD_CLICK_MS = 120.0;
+    const double PRESS_HOLD_SCROLL_MS = 90.0;
+    const double FOG_PRESS_GROW = 0.12;  // 按下时 fog 半径最多放大 12%
+    const double RIPPLE_MS = 260.0;
+    const double RIPPLE_R0 = 5.0;
+    const double RIPPLE_R1 = 26.0;
+    const double RIPPLE_ALPHA = 0.34;
     // 0.3s 彗星尾：只记录光圈历史点，按年龄缩窄淡出；箭头永不进残影
     const double TRAIL_GHOST_MS = 533.0;
     const float TRAIL_HEAD_OPACITY = 0.24f;
@@ -973,16 +982,22 @@ static double Clamp(double v, double lo, double hi) { return v < lo ? lo : (v > 
 
     void FireGesture(string kind, int count, double holdMs, double dragDur, double toX, double toY, double now)
     {
-        pressStart = now;
-        pressEndAt = kind == "drag" ? now + dragDur : (kind == "press" ? now + Math.Max(90.0, holdMs) : (kind == "scroll" ? now : now + 130.0));
-        if (kind == "click" || kind == "press") pressAnimT = now;
+        bool isPress = kind == "click" || kind == "press" || kind == "scroll" || kind == "drag";
+        if (isPress)
+        {
+            pressStart = now;
+            pressEndAt = kind == "drag" ? now + dragDur
+                : (kind == "press" ? now + Math.Max(90.0, holdMs)
+                : (kind == "scroll" ? now + PRESS_HOLD_SCROLL_MS : now + PRESS_HOLD_CLICK_MS));
+            if (kind == "click" || kind == "press") pressAnimT = now;
+        }
         if (kind == "click")
         {
             int n = Math.Min(3, count);
             for (int i = 0; i < n; i++)
             {
                 Ripple r = new Ripple();
-                r.x = curX; r.y = curY; r.start = now; r.delay = i * 90; r.maxR = 30;
+                r.x = curX; r.y = curY; r.start = now; r.delay = i * 90; r.maxR = RIPPLE_R1;
                 ripples.Add(r);
             }
         }
@@ -1179,8 +1194,8 @@ void PollAttachedWindow(double now)
         }
         if (pressAnimT > 0 && now - pressAnimT > 600) pressAnimT = -1e9;
 
-        // Cursor+96 proportionalScale：官方 BBDC0 按压弹簧 1.0→0.7（response 0.5500151, damping 0.8250421）
-        propScaleSpring.target = now < pressEndAt ? 0.7 : 1.0;
+        // 按压弹簧：按住时快速缩到 PRESS_SCALE，松开带轻微回弹归位
+        propScaleSpring.target = now < pressEndAt ? PRESS_SCALE : 1.0;
         propScaleSpring.Advance(dtSec);
         proportionalScale = propScaleSpring.x;
 
@@ -1453,7 +1468,8 @@ void PollAttachedWindow(double now)
     // placement(hotspot) → displayScale → stretchRotation(axis)→stretchScale(sx,sy)→stretchCounterRotation(-axis)
     // → composite(opacity) → { fog/fogBlur（仅随 proportionalScale）; artworkScale(prop)→artworkTilt→artworkRotation→artwork/artworkBlur }
     void DrawPose(Graphics g, float cx, float cy, double baseRot, double tilt, double axis,
-                  double sx, double sy, double pivotX, double prop, float comp, float bl, int layerMask = 3)
+                  double sx, double sy, double pivotX, double prop, float comp, float bl, int layerMask = 3,
+                  double fogBoost = 1.0)
     {
         if (comp <= 0.001f) return;
         const float s = 1.0f; // p8 = Cursor+88 光栅缩放
@@ -1480,10 +1496,11 @@ void PollAttachedWindow(double now)
         // N38 总不透明度（compositeOpacity=p10），其下 z 序自底向上：
         // N68 模糊雾 → N58 清晰雾 → N40 美术支路（N48 tilt → N50 baseRot → N70 模糊美术 / N60 清晰美术）
         GraphicsState fsv = g.Save();
-        if (Math.Abs(ps - 1f) > 1e-5f)
+        if (Math.Abs(ps - 1f) > 1e-5f || Math.Abs(fogBoost - 1.0) > 1e-5)
         {
+            float fscale = (float)(Math.Max(0.05, prop) * fogBoost);
             g.TranslateTransform(54f, 55f);
-            g.ScaleTransform(ps, ps);
+            g.ScaleTransform(fscale, fscale);
             g.TranslateTransform(-54f, -55f);
         }
         if ((layerMask & 1) != 0)
@@ -1617,6 +1634,31 @@ void PollAttachedWindow(double now)
         EmitTrailSegment(prev, live, false, step, now, hx, hy, comp);
     }
 
+    // 落点涟漪：单圈细环从落点中心向外扩散并淡出（#339cff，低透明度）
+    void DrawRipples(double now, float hx, float hy, float comp)
+    {
+        if (ripples.Count == 0 || comp <= 0.001f) return;
+        for (int i = 0; i < ripples.Count; i++)
+        {
+            Ripple rp = ripples[i];
+            double u = (now - rp.start - rp.delay) / RIPPLE_MS;
+            if (u < 0.0 || u >= 1.0) continue;
+            double ease = 1.0 - (1.0 - u) * (1.0 - u);
+            float rad = (float)LerpD(RIPPLE_R0, rp.maxR, ease);
+            float op = comp * (float)(RIPPLE_ALPHA * Math.Pow(1.0 - u, 1.4));
+            if (op <= 0.003f) continue;
+            float cx = hx + (float)(rp.x - curX);
+            float cy = hy + (float)(rp.y - curY);
+            int a = ClampA((int)Math.Round(op * 255.0));
+            using (Pen pen = new Pen(Color.FromArgb(a, 51, 156, 255), 1.8f))
+            {
+                pen.StartCap = System.Drawing.Drawing2D.LineCap.Round;
+                pen.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                rg.DrawEllipse(pen, cx - rad, cy - rad, rad * 2f, rad * 2f);
+            }
+        }
+    }
+
     void Render(double now)
     {
         int baseX = (int)Math.Round(curX);
@@ -1632,7 +1674,11 @@ void PollAttachedWindow(double now)
 
         // 0.3s 彗星尾：只画光圈历史，按年龄缩窄成尖尾；箭头只画当前一帧
         DrawFogTrail(now, hx, hy, comp);
-        DrawPose(rg, hx, hy, poseBaseRot, poseTilt, poseAxis, poseScaleX, poseScaleY, posePivotX, proportionalScale, comp, bl);
+        DrawRipples(now, hx, hy, comp);
+        // 按压程度 0..1：箭头缩小时 fog 半径略放大
+        float press01 = (float)Math.Max(0.0, Math.Min(1.2, (1.0 - proportionalScale) / (1.0 - PRESS_SCALE)));
+        float fogBoost = 1.0f + (float)FOG_PRESS_GROW * press01;
+        DrawPose(rg, hx, hy, poseBaseRot, poseTilt, poseAxis, poseScaleX, poseScaleY, posePivotX, proportionalScale, comp, bl, 3, fogBoost);
 
         // Release the Graphics BEFORE GetHbitmap; otherwise GDI+ may hand back an empty DIB.
         rg.Flush(FlushIntention.Sync);

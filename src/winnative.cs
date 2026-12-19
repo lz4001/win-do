@@ -31,6 +31,10 @@ class WinNative
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
 
+    [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr hWnd, ref POINT pt);
+    [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr hWnd, POINT pt, uint flags);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
     static string Esc(string s)
     {
         if (s == null) return "";
@@ -451,6 +455,53 @@ class WinNative
         catch (Exception ex) { return "{\"ok\":false,\"code\":\"mouse_inject_unavailable\",\"error\":" + Q(ex.Message) + "}"; }
     }
 
+    // 后台滚轮：PostMessage WM_MOUSEWHEEL / WM_MOUSEHWHEEL 给目标窗口（光标点处最深子窗口），
+    // 不调用 SetForegroundWindow、不移动真实鼠标、不发系统输入，前台窗口不受影响。
+    static string HandleBgScroll(string[] a)
+    {
+        try
+        {
+            if (a.Length < 5) return "{\"ok\":false,\"code\":\"invalid_argument\",\"error\":\"bgscroll needs hwnd sx sy dy dx\"}";
+            IntPtr h = Hwnd(a[0]);
+            if (h == IntPtr.Zero || !IsWindow(h)) return "{\"ok\":false,\"code\":\"window_unavailable\",\"error\":\"invalid hwnd\"}";
+            int sx = 0, sy = 0;
+            int.TryParse(a[1], out sx); int.TryParse(a[2], out sy);
+            double dy = 0, dx = 0;
+            double.TryParse(a[3], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dy);
+            double.TryParse(a[4], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dx);
+            IntPtr target = h;
+            for (int depth = 0; depth < 16; depth++)
+            {
+                POINT cp; cp.X = sx; cp.Y = sy;
+                if (!ScreenToClient(target, ref cp)) break;
+                IntPtr child = ChildWindowFromPointEx(target, cp, 0x1 | 0x2 | 0x4);
+                if (child == IntPtr.Zero || child == target) break;
+                target = child;
+            }
+            // API 约定 deltaLinesY 正数=向下滚；Win32 WM_MOUSEWHEEL 正 delta=向上滚，故取反
+            int wdy = -(int)Math.Round(dy * 120.0);
+            int wdx = (int)Math.Round(dx * 120.0);
+            if (dy != 0.0 && wdy == 0) wdy = dy > 0 ? -120 : 120;
+            if (dx != 0.0 && wdx == 0) wdx = dx > 0 ? 120 : -120;
+            IntPtr lparam = (IntPtr)(((sy & 0xFFFF) << 16) | (sx & 0xFFFF));
+            bool ok = true; int sent = 0;
+            if (wdy != 0)
+            {
+                IntPtr wp = (IntPtr)((int)((wdy & 0xFFFF) << 16));
+                ok = PostMessage(target, 0x020A, wp, lparam) && ok;
+                sent++;
+            }
+            if (wdx != 0)
+            {
+                IntPtr wp = (IntPtr)((int)((wdx & 0xFFFF) << 16));
+                ok = PostMessage(target, 0x020E, wp, lparam) && ok;
+                sent++;
+            }
+            return "{\"ok\":" + B(ok) + ",\"sent\":" + sent + ",\"target\":\"" + target.ToInt64() + "\",\"wheelY\":" + wdy + ",\"wheelX\":" + wdx + "}";
+        }
+        catch (Exception ex) { return "{\"ok\":false,\"code\":\"action_failed\",\"error\":" + Q(ex.Message) + "}"; }
+    }
+
     // Read the main document text through UI Automation (TextPattern) - no keyboard,
     // no selection, no clipboard. Sends nothing to any foreground window.
     static string HandleDocText(string[] a)
@@ -521,6 +572,7 @@ class WinNative
                 case "waitel": Console.WriteLine(HandleWaitElement(rest)); break;
                 case "mouse": Console.WriteLine(HandleMouse(rest)); break;
                 case "doctext": Console.WriteLine(HandleDocText(rest)); break;
+                case "bgscroll": Console.WriteLine(HandleBgScroll(rest)); break;
                 case "idle":
                     {
                         LASTINPUTINFO li = new LASTINPUTINFO(); li.cbSize = (uint)Marshal.SizeOf(li);

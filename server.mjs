@@ -1558,12 +1558,29 @@ async function handleActionInner(args) {
     }
     case 'scroll': {
       const row = await rowCache();
-      const p = buildWindowActionParams(row, args);
-      if (typeof args.x !== 'number' || typeof args.y !== 'number') throw new Error('scroll 需要 x/y');
-      p.deltaLinesX = args.deltaLinesX || 0;
-      p.deltaLinesY = args.deltaLinesY || 0;
-      const res = await windowCall(row, 'scroll', p, args, true);
-      return { ok: true, windowId: row.windowId, result: res };
+      const a = resolvePointerSpace(row, args);
+      if (typeof a.x !== 'number' || typeof a.y !== 'number') throw fail('invalid_argument', 'scroll 需要 x/y');
+      let px = a.x, py = a.y;
+      if (a.relative) {
+        const rb = row.bounds || { width: 0, height: 0 };
+        px = Math.round(rb.width * a.x / 1000); py = Math.round(rb.height * a.y / 1000);
+      }
+      const dY = Number(a.deltaLinesY) || 0;
+      const dX = Number(a.deltaLinesX) || 0;
+      if (!dY && !dX) throw fail('invalid_argument', 'scroll 需要 deltaLinesY 或 deltaLinesX');
+      presentTarget(row);
+      guiBusy++;
+      let bg;
+      try {
+        // 指针先滑到落点播滚动光圈；滚轮走 PostMessage 后台消息，不切前台、不动真实鼠标
+        await cursor.point(row, { x: px, y: py, gesture: { kind: 'scroll' } }, 6000);
+        const rb = row.bounds || { x: 0, y: 0 };
+        const sx = Math.round((Number(rb.x) || 0) + px);
+        const sy = Math.round((Number(rb.y) || 0) + py);
+        bg = await nativeCall(['bgscroll', String(row.hwnd), String(sx), String(sy), String(dY), String(dX)]);
+        if (!bg || bg.ok === false) throw fail((bg && bg.code) || 'action_failed', (bg && bg.error) || 'background scroll failed');
+      } finally { guiBusy--; }
+      return { ok: true, windowId: row.windowId, result: { scroll: 'background', dy: dY, dx: dX, target: bg.target, sent: bg.sent, foregroundUntouched: true } };
     }
     case 'type':
     case 'typeText': {

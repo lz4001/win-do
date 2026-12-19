@@ -44,6 +44,9 @@ $cli = "$skills\win-do\bin\wscall.exe"
 ## 浏览器与淘宝配方
 - 普通明确指定本机 Edge 的窗口操作：`windows {app:"msedge"}` 取 hwnd → `openUrl {hwnd,url}` → `snapshot`/`screenshot`/`click`。禁止用 `Start-Process msedge <url>` 开网页；没有 Edge 窗口时 `launch {"selector":"<msedge.exe 绝对路径>"}` 再取 hwnd。
 - **打开本机 Edge 一律用正常模式，不用调试模式**：严禁为普通任务加 `--remote-debugging-port` 或用 `browser-run.mjs --launch`（CDP 调试 profile `%TEMP%\edge-debug-profile`）打开网页/操作 Edge；调试 Edge + 本地 CDP **仅限**下方淘宝/天猫专用流程，任务收尾只关闭自己开的窗口、不清 profile。
+- **标签纪律（最多留 1 个）**：看多条结果时尽量在**同一个标签内跳转/返回**（点进去读完按 Alt+← 返回或直接改地址），不要每点一条就新开标签。任务收尾时只留 **1 个**标签作为给用户的入口，其余自己开的标签全部关掉（`pressKey` Ctrl+W，或点标签页关闭按钮）；绝不把一堆翻过的搜索页/帖子页留给用户手动清理。
+- **读网页要翻完或明确停在哪**：`pageText` 一次返回的文本可能只是首屏加载出的内容。先看 `truncated` 和文本里有没有页脚/列表结束：页面短、内容不多就继续 `scroll` 往下翻到页脚再停；Reddit/X/小红书这类信息流是懒加载的，**至少向下滚 1–3 屏**触发加载后再读；遇到超长页面可选择性读前几屏 + 高赞/前几条评论，但要说明只读了前一部分（如“`more replies` 未展开”），不能默认整页已读完。
+- **`scroll` 不闪前台**：滚动走 `winnative bgscroll` 后台 PostMessage，不切前台、不动真实鼠标；普通 `scroll {hwnd,x,y,deltaLinesY}` 即可（正数向下），不需要也不允许为了滚动去激活窗口或改用会抢前台的系统鼠标输入。
 - **必须先确认拿到的是真浏览器窗口**：`windows {app:"msedge"}` 现在返回 `kind`（`browser`/`pwa`/`webview`/`app`），并把 Edge/Chrome **应用模式网页应用（PWA，如装在任务栏的 DeepSeek、飞书、Notion）** 与 WebView2 组件窗口放进 `skipped[]` 不计入结果；返回 `count:0` + `hint` 时说明本机没有浏览器窗口，去 `launch` 新建，**不要**去操作 `skipped` 里的窗口。取窗口时优先 `windows {app:"msedge",kind:"browser"}`。
 - **淘宝/天猫专用流程**只用调试 Edge + 本地 CDP：`bin/browser-run.mjs --launch --port 9222`（固定 profile `%TEMP%\edge-debug-profile`，常驻复用；仅任务收尾才 `--stop-browser`/`--close-browser`）。流程细节见 `references/workflow.md`，配方在技能目录 `recipes/`。
 - **配方索引（按需读正文，未命中不读文件）**：

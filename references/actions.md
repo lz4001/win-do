@@ -11,7 +11,7 @@
 | `click` | `hwnd elementId+snapshotId` 或 `hwnd x+y`；`space? "image"/"screen"` `shotId?` `label?` `clickCount? mouseButton? modifiers? holdMs?` | 后台点击；默认 x/y 为窗口物理像素；`space:"image"` 配 `shotId` 按 scale/裁剪换算；`space:"screen"` 用屏幕绝对坐标 |
 | `hover` / `mouseMove` | `hwnd x+y` 或 `elementId+snapshotId` | 后台移动（会把虚拟指针带动画移过去，不改真实鼠标） |
 | `drag` | `hwnd fromX/fromY/toX/toY`（或 `relative`） | 后台拖拽并播拖拽动画 |
-| `scroll` | `hwnd x+y deltaLinesX? deltaLinesY?` | 滚动（系统输入，会短闪目标窗口前台） |
+| `scroll` | `hwnd x+y deltaLinesX? deltaLinesY?` | 后台滚动：指针先滑到落点播滚动光圈，再经 `winnative bgscroll` 向目标窗口 PostMessage `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`（`deltaLinesY` 正数=向下滚）。**不切前台、不动真实鼠标**，前台不是目标窗口也不会闪；返回 `result.scroll:"background"`。
 | `type` / `typeText` | `hwnd text` | 文本输入（系统输入，短闪后还原） |
 | `key` / `pressKey` | `hwnd key modifiers?` | 按键（后台键盘消息，部分控件需先聚焦） |
 | `paste` | `hwnd text format?` | 粘贴（系统输入） |
@@ -38,7 +38,7 @@
 
 1. 常态不减速：普通点击走后台路径，不强制每步截图；只有动态浮层或结果未出现时才轻量确认一次。
 2. 同一坐标/同一后台点击最多 1 次；浮层被关或没变化立即换策略。
-3. 兜底最多两步：① 键盘（Tab/方向键/Enter 或直接改 URL/搜关键词）→ ② 短闪前台的系统输入（`typeText`/`scroll`/`pressKey`）并自动还原；选完立刻确认。
+3. 兜底最多两步：① 键盘（Tab/方向键/Enter 或直接改 URL/搜关键词）→ ② 短闪前台的系统输入（`typeText`/`pressKey`）并自动还原；选完立刻确认。`scroll` 走后台消息，不需要也不允许闪前台。
 4. 失败先 Esc/返回恢复页面；成功且可复用的多步流程写成配方，失败只提炼根因不写配方。
 5. 选品/表单优先用可验证字段直接缩小范围，不要在不生效的筛选项上反复点击；确认筛选未生效就换关键词/排序/手选。
 
@@ -47,9 +47,9 @@
 - **接管即亮**：任何会接触目标窗口的动作（`click`/`drag`/`hover`/`scroll`/`invoke`/`setValue`/`pageText`/`focus`/`screenshot`/`snapshot` 等走窗口的调用，以及 `show`/`activate`/`window`/`highlight`/`preview`）都会进入「接管态」：立刻给目标窗口亮钴蓝高光边框并弹出预览窗（隔离桌面模式下由 `preview-host --mode sandbox` 的预览窗画蓝色高亮边框，因为隔离桌面里的动画器用户看不见）。`liveframe` 返回 `active:true/false` 告诉预览宿主当前是否处于接管态。`highlight {"off":true}` / `preview {"off":true}` / 用户手动关闭正在接管的预览窗 / 桥空闲退出 时释放接管态（清高光、关预览、隐藏指针）。
 - **心跳续亮**：接管态期间桥每 8 秒对当前目标重发一次高光/预览心跳，不会因为模型思考间隔把高光淡掉；空闲自动清理在接管态下不生效（只有非接管态才按软空闲兜底）。
 - **指针立即出现**：窗口刚被接管（或切换到新窗口目标）时，虚拟指针**立刻可见**地出现在该窗口**中心**作为基点（`place`，无滑动动画），并限制在窗口可视范围内；后端运算/模型等待期间一直停在最后位置，不会消失。
-- **所有鼠标操作都有动画**：`click`/`drag`/`hover`/`mouseMove`/`scroll` 都会驱动虚拟指针沿轨迹滑到目标点并播放对应效果（移动有 0.53s 彗星光圈拖尾，点击有落点光圈，滚动有光圈反馈）；点击/拖动/滚动在移动动画完成后才执行真实操作，两个点击点之间自动连线移动。元素级 `click elementId` 尽量按元素中心移动；`invoke`/`setValue`/`typeText` 等无坐标动作保持指针位置不动。
+- **所有鼠标操作都有动画**：`click`/`drag`/`hover`/`mouseMove`/`scroll` 都会驱动虚拟指针沿轨迹滑到目标点并播放对应效果（移动有 0.53s 彗星光圈拖尾；点击按下时箭头快速缩到 0.91、fog 光晕放大 12% 再回弹，并有一圈 #339cff 落点涟漪从 5px 扩散到 26px、260ms 淡出；滚动/拖拽也有相同光圈反馈）；点击/拖动/滚动在移动动画完成后才执行真实操作，两个点击点之间自动连线移动。元素级 `click elementId` 尽量按元素中心移动；`invoke`/`setValue`/`typeText` 等无坐标动作保持指针位置不动。
 - **窗口跟随与关闭清理**：指针在目标窗口内按相对位置绑定——窗口移动或缩放时按原相对位置映射并继续限制在窗口范围内（顶部不会跳到最底部）；目标窗口关闭或最小化时指针自动隐藏，新窗口接管时重新在中心出现。
-- **Codex 同款光标**：从 `codex-computer-use.exe` 逆向出的原生绘制逻辑复刻——Direct2D 矢量 13 点多边形（归一化坐标，18 逻辑px 盒，画布 126），填充 RGB(0.03,0.03,0.03) 不透明、描边白色 alpha 0.8、线宽 2/18 盒；4× 超采样光栅化，按 Codex 原始 18px 1:1 尺寸显示，热点对准设计盒原点（画布 58.5,58.5）。fog 光晕＝剪影高斯模糊 #339cff、alpha 0.5、σ16 逻辑px（逆向常量）；不再画自定义拖尾/波纹。`--capture` 允许被截图（调试用），默认 `WDA_EXCLUDEFROMCAPTURE`。
+- **Codex 同款光标**：从 `codex-computer-use.exe` 逆向出的原生绘制逻辑复刻——Direct2D 矢量 13 点多边形（归一化坐标，18 逻辑px 盒，画布 126），填充 RGB(0.03,0.03,0.03) 不透明、描边白色 alpha 0.8、线宽 2/18 盒；4× 超采样光栅化，按 Codex 原始 18px 1:1 尺寸显示，热点对准设计盒原点（画布 58.5,58.5）。fog 光晕＝剪影高斯模糊 #339cff、alpha 0.5、σ16 逻辑px（逆向常量）；拖尾只留 fog 光圈残影（箭头不残影），点击另有缩放 + 涟漪反馈。`--capture` 允许被截图（调试用），默认 `WDA_EXCLUDEFROMCAPTURE`。
 
 ## 前台归还（foreground return）
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### 虚拟指针：点击反馈可视化 + 后台滚动不抢前台
+- 修复 `ripples` 只创建/清理却从未绘制的问题：新增 `DrawRipples`，点击/滚动/拖拽在落点画单圈 `#339cff` 细环（半径 5→26px、260ms 淡出、低透明度）。
+- 按压缩放改为清晰可辨的轻量反馈：`1.0→0.91`（response 0.18 / damping 0.72），按住 120ms 后带轻微回弹归位；按压缩放不再作用于普通 `move/hover`。
+- 按下时 fog 光晕半径最多放大 12%（`FOG_PRESS_GROW`），与箭头缩小同步；真实点击仍在落点帧执行，动画延续到点击之后。
+- 新增 `winnative bgscroll <hwnd> <sx> <sy> <dy> <dx>`：从目标顶层窗口向下找光标点处最深子窗口，`PostMessage` `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`，不调用 `SetForegroundWindow`、不移动真实鼠标、不发系统输入。
+- `server.mjs` 的 `scroll` 动作改走后台滚动：先让虚拟指针滑到落点播滚动光圈，再调用 `bgscroll`；`deltaLinesY` 正数=向下；实测 Edge 页面正常滚动且前台窗口保持不变（前台不是 Edge 时也不闪）。
+- `SKILL.md` / `references/actions.md` 补三条规则：标签最多留 1 个、其余自己关；读网页按页脚/懒加载判断翻屏，不默认整页已读；`scroll` 不闪前台。
+
 ## 1.2.0 - 2026-12-19
 
 ### 虚拟指针视觉与交互大更新
