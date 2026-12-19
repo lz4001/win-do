@@ -10,7 +10,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { snapshotLines, extractSnapshotMeta, linesDiff, normalizeHwnd } from './lib/pure.mjs';
+import { snapshotLines, extractSnapshotMeta, linesDiff, normalizeHwnd, filterWindowRows } from './lib/pure.mjs';
 import { classifyAction, readonlyAllowed } from './lib/policy.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1399,25 +1399,15 @@ async function handleActionInner(args) {
         bounds: r.bounds, isOnScreen: r.isOnScreen !== false,
         minimized: !!r.minimized, foreground: !!r.foreground,
       }));
-      if (args.visibleOnly) out = out.filter(r => r.isOnScreen);
       // PWA / WebView 组件与浏览器同进程名（msedge.exe / msedgewebview2.exe），
       // 按 app 查询浏览器时必须先剔除，否则会把“装成桌面应用的网页”误当成 Edge。
       let skipped = [];
       const looksLikeBrowser = args.app && /edge|chrome|browser|brave/i.test(String(args.app));
       if (looksLikeBrowser && args.includeFakeBrowser !== true) {
-        skipped = out.filter(r => r.kind === 'pwa' || r.kind === 'webview')
+        skipped = out.filter(r => (r.kind === 'pwa' || r.kind === 'webview') && (!args.visibleOnly || r.isOnScreen))
           .map(r => ({ hwnd: r.hwnd, title: r.title, app: r.app, kind: r.kind, minimized: r.minimized }));
-        out = out.filter(r => r.kind !== 'pwa' && r.kind !== 'webview');
       }
-      if (args.app) {
-        const q = String(args.app).toLowerCase();
-        out = out.filter(r => (r.app || '').toLowerCase().includes(q) || (r.exe || '').toLowerCase().includes(q));
-      }
-      if (args.title) {
-        const q = String(args.title).toLowerCase();
-        out = out.filter(r => (r.title || '').toLowerCase().includes(q));
-      }
-      if (args.kind) out = out.filter(r => r.kind === String(args.kind));
+      out = filterWindowRows(out, args);
       const res = { ok: true, count: out.length, windows: out };
       if (skipped.length) res.skipped = skipped;
       if (looksLikeBrowser && !out.length) {
@@ -1751,9 +1741,31 @@ async function handleActionInner(args) {
       // Open a URL INSIDE the given browser window (hwnd), never via
       // Start-Process msedge (which lands in whichever Edge window happens to
       // be most recently active — wrong when the user has several).
-      const row = await rowCache();
       const url = String(args.url || '').trim();
       if (!url) throw fail('invalid_argument', 'openUrl 需要 url');
+      let row;
+      if (args.hwnd || args.windowId) row = await rowCache();
+      else if (args.app || args.title || args.kind) {
+        // 免 hwnd：直接按 app/title/kind 匹配窗口（省掉一次 windows 往返）。
+        const rows = await enumerateWindows(true);
+        const mapped = rows.map(r => ({
+          hwnd: r.hwnd, windowId: r.hwnd, app: r.app, appId: r.exe || r.app, kind: r.kind || 'app',
+          title: r.title, pid: r.pid, exe: r.exe, bounds: r.bounds,
+          isOnScreen: r.isOnScreen !== false, minimized: !!r.minimized, foreground: !!r.foreground,
+        }));
+        const matches = filterWindowRows(mapped, args);
+        if (!matches.length) {
+          return {
+            ok: false, code: 'window_unavailable',
+            error: 'openUrl 没有匹配到窗口；从 windows 列表选一个 hwnd 重新调用',
+            windows: mapped.filter(r => r.isOnScreen).slice(0, 20)
+              .map(r => ({ hwnd: r.hwnd, app: r.app, kind: r.kind, title: r.title, foreground: r.foreground })),
+          };
+        }
+        const pick = matches.find(r => r.foreground) || matches.find(r => r.isOnScreen) || matches[0];
+        row = rows.find(r => r.hwnd === pick.hwnd);
+        if (!row) throw fail('window_unavailable', 'openUrl 选中的窗口已消失，请重试');
+      } else throw fail('invalid_argument', 'openUrl 需要 hwnd，或 app/title/kind 选择器');
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const keyCall = async (key, modifiers) => {
         const ka = { key };
@@ -1794,7 +1806,7 @@ async function handleActionInner(args) {
         await returnFocus(row, outerFg);
         armForegroundGuard(row, outerFg);
       }
-      return { ok: true, windowId: row.windowId, url, newTab, reusedTab: !newTab };
+      return { ok: true, windowId: row.windowId, title: row.title, url, newTab, reusedTab: !newTab };
     }
     case 'monitors': {
       const res = await nativeCall(['monitors']);

@@ -54,6 +54,9 @@ foreach ($f in @('SKILL.md','README.md','server.mjs','lib\pure.mjs','lib\policy.
   if (-not (Test-Path (Join-Path $root $f))) { Fail "missing $f" }
 }
 Pass 'required files present'
+$helpOut = & (Join-Path $root 'bin\wscall.exe') --help 2>$null | Out-String
+if ($helpOut -notmatch '--warm') { Fail 'wscall --help missing --warm' }
+Pass 'wscall --help lists --warm'
 $skillLen = (Get-Item (Join-Path $root 'SKILL.md')).Length
 if ($skillLen -gt 20000) { Fail "SKILL.md is too large ($skillLen bytes)" }
 Pass "SKILL.md lightweight ($skillLen bytes)"

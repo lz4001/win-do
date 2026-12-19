@@ -1,6 +1,6 @@
 // win-do 纯函数与策略表单测：node tests/unit.mjs
 import assert from 'node:assert/strict';
-import { snapshotLines, extractSnapshotMeta, linesDiff, normalizeHwnd } from '../lib/pure.mjs';
+import { snapshotLines, extractSnapshotMeta, linesDiff, normalizeHwnd, filterWindowRows } from '../lib/pure.mjs';
 import { classifyAction, readonlyAllowed } from '../lib/policy.mjs';
 
 let passed = 0;
@@ -42,6 +42,23 @@ t('normalizeHwnd handles decimal/hex/number/empty', () => {
   assert.equal(normalizeHwnd(6163056), '6163056');
   assert.equal(normalizeHwnd(''), '');
   assert.equal(normalizeHwnd(null), '');
+});
+
+t('filterWindowRows picks real browser windows and drops pwa/webview', () => {
+  const rows = [
+    { hwnd: '1', app: 'msedge', exe: 'msedge.exe', kind: 'browser', title: 'X - 搜索', isOnScreen: true, foreground: false },
+    { hwnd: '2', app: 'msedge', exe: 'msedge.exe', kind: 'pwa', title: 'DeepSeek', isOnScreen: true },
+    { hwnd: '3', app: 'msedgewebview2', exe: 'msedgewebview2.exe', kind: 'webview', title: 'Feishu', isOnScreen: true },
+    { hwnd: '4', app: 'msedge', exe: 'msedge.exe', kind: 'browser', title: '隐藏', isOnScreen: false },
+    { hwnd: '5', app: 'chrome', exe: 'chrome.exe', kind: 'browser', title: 'other', isOnScreen: true },
+  ];
+  assert.deepEqual(filterWindowRows(rows, { app: 'msedge' }).map(r => r.hwnd), ['1', '4']);
+  assert.deepEqual(filterWindowRows(rows, { app: 'msedge', kind: 'browser', title: 'x -' }).map(r => r.hwnd), ['1']);
+  assert.deepEqual(filterWindowRows(rows, { app: 'msedge', includeFakeBrowser: true }).map(r => r.hwnd), ['1', '2', '3', '4']);
+  assert.deepEqual(filterWindowRows(rows, { app: 'msedge', kind: 'browser' }).map(r => r.hwnd), ['1', '4']);
+  assert.deepEqual(filterWindowRows(rows, { kind: 'browser', visibleOnly: true, title: '搜索' }).map(r => r.hwnd), ['1']);
+  assert.deepEqual(filterWindowRows(rows, { app: 'nope' }), []);
+  assert.deepEqual(filterWindowRows(null, { app: 'msedge' }), []);
 });
 
 t('classifyAction keeps level/door contract', () => {

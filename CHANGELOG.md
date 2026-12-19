@@ -1,5 +1,15 @@
 # Changelog
 
+## 未发布（未升版本号）
+
+### 启动提速与触发消歧
+- `SKILL.md` 重排为「30 秒开工卡 → 触发范围 → 浏览器要点 → 核心流程 → 防踩坑」；组件说明、隔离桌面模式等长尾内容原样移入 `references/actions.md`。文件数不变，技能条目仍只有 win-do 一个。
+- frontmatter `description` 补上“用我电脑…”“用浏览器打开/查…”“使用浏览器做…”等触发说法，并提示首次可并行 `wscall.exe --warm` 预热桥。
+- `wscall.exe --warm`：只拉起桥并 `_ping` 确认就绪，不执行动作；已起则秒回（`already:true`），可与读 SKILL.md 并行。
+- `openUrl` 支持免 hwnd 选择器（`app`/`title`/`kind`，与 `windows` 共用同一套过滤规则）：多个匹配取 前台→可见→首个；无匹配返回 `window_unavailable` + 可见窗口列表；返回新增 `title`。
+- 窗口过滤逻辑抽到 `lib/pure.mjs` 的 `filterWindowRows`，`windows` 与 `openUrl` 共用；`tests/unit.mjs` 增补用例，`tests/smoke.ps1` 增 `--warm` 帮助检查。
+- 未改 `VERSION`（仍为 1.3.0），未打新 tag。
+
 ## 1.3.0 - 2026-12-19
 
 ### 结构与资源收尾

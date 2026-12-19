@@ -9,7 +9,7 @@
 - `bin/preview-host.exe`（源码 `src/preview-host.cs`）— 统一预览宿主：`--mode foreground`（单窗口 DWM 缩略预览）与 `--mode sandbox`（隔离桌面实时画面）；圆角、悬浮菜单（最小化/置顶/吸附↔自由缩放/关闭）、位置/模式/尺寸记忆；不再用 PowerShell + Add-Type 现场编译。
 - `bin/virtual-cursor.exe` — 自研虚拟指针覆盖层（点击穿透、不抢焦点、贝塞尔移动/拖尾/波纹）。
 - `server.mjs` — 常驻桥（127.0.0.1:47823，空闲自退），接原生执行器、动画器、虚拟光标与预览宿主；策略门/审计；`sequence` 批量。
-- `bin/wscall.exe` — 唯一命令行入口（约 40–90ms；自动拉起桥；`--port 47824` 连隔离桌面）。
+- `bin/wscall.exe` — 唯一命令行入口（约 40–90ms；自动拉起桥；`--warm` 只预热不执行动作；`--port 47824` 连隔离桌面）。
 - `bin/winnative.exe`（窗口/截图/剪贴板/PrintWindow 辅助）、`bin/winenum.exe`（窗口枚举）、`bin/sandboxd.exe`（隔离桌面助手：`WinSta0\WinDoSandbox`，支持 `bridge`/`preview`/`run`/`finish`/`destroy`/`status`）。
 - `recipes/`（技能内配方）、`recipes.py`（检索工具）、`references/`（`actions.md` 全部 action；`workflow.md` 淘宝 CDP）、`icons/`。
 - 已移除旧 wpm 引擎、`hud.ps1`、`call.py` 与第三方浏览器文档，保持技能轻量。

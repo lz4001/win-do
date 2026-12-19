@@ -26,7 +26,7 @@
 | `mouse` | `direction: down|up` `mouseButton: left|right|middle` `takeover:true` | 仅 L1：需 `policy=full` + `takeoverAllowed` + `mouseInjectAllowed` + 显式 `takeover:true` |
 | `handoff` | `op: hold|release|status`；`ttlMs? owner?` | 会话租约（1000–3600000ms，默认 600000）；`status` 返回剩余时长 |
 | `show` / `activate` | `hwnd` | 还原窗口 / 显式切前台（确认必要且用户允许时用）；动作结束后自动把前台归还给调用前的前台窗口（见「前台归还」） |
-| `openUrl` | `hwnd url newTab?` | 在指定浏览器窗口内打开 URL（Ctrl+L→输入→回车，只作用该 hwnd）；当前标签是空白"新标签页"时直接复用该标签，否则 Ctrl+T 新开；`newTab:false` 强制在当前标签打开；失败时自动 Ctrl+W 回滚刚开的空标签并归还前台；禁止 `Start-Process msedge <url>` |
+| `openUrl` | `hwnd` **或** `app? title? kind?` 选择器；`url`；`newTab?` | 在指定浏览器窗口内打开 URL（Ctrl+L→输入→回车，只作用该 hwnd）；当前标签是空白"新标签页"时直接复用该标签，否则 Ctrl+T 新开；`newTab:false` 强制在当前标签打开；失败时自动 Ctrl+W 回滚刚开的空标签并归还前台；禁止 `Start-Process msedge <url>`。**免 hwnd 选择器**：不传 hwnd 而传 `app`/`title`/`kind`（如 `{"action":"openUrl","app":"msedge","kind":"browser","url":"…"}`）时直接按 `windows` 同一套规则匹配窗口，多个匹配取 前台→可见→首个；一个都没匹配到返回 `ok:false, code:"window_unavailable"` 并附 `windows[]` 可见窗口列表（从里面选 hwnd 重试）。返回含 `windowId/title/url/newTab/reusedTab` |
 | `preview` | `hwnd? on? off?` | 单窗 AI 预览：`{"hwnd":"…"}` 切目标，`{"on":true}` 重开当前，`{"off":true}` 全关 |
 | `highlight` | `hwnd` 或 `off:true` | 非 wscall 执行器（本地 CDP 脚本）用的焦点高光入口；同步唯一高亮与预览；`--no-highlight` 可关 |
 | `status` | — | 桥、helper、动画器、预览窗、focus/queue/lease/policy/gates 状态 |
@@ -65,3 +65,41 @@
 - 拒绝码：`invalid_argument` `policy_denied` `takeover_unavailable` `mouse_inject_unavailable` `app_launch_denied` `stale_snapshot` `stale_screenshot` `ambiguous_target` `unreachable` `window_unavailable` `timeout` `no_text`。
 - 批量 `sequence` 每步都过策略门，`readonly` 下嵌套写动作会被逐项拒绝（不能借 `sequence` 绕过）。
 - 桥配置：`%LOCALAPPDATA%\win-do\policy.json` 改完下一次请求即生效；`audit.jsonl` 每次调用追加一行（文本只记长度不记内容）。环境变量 `WIN_DO_IDLE_MS`（默认 600000）、`WIN_DO_SOFT_IDLE_MS`（默认 20000，仅非接管态兜底）、`WIN_DO_NO_IDLE=1` 可用于测试。
+
+## 命令行入口与预热（wscall.exe）
+
+- `wscall.exe '<json>'`：发一条动作给桥；桥不在时自动拉起（默认端口 47823，冷启动约 3–5s；暖态单步 0.2–0.6s）。
+- `wscall.exe --warm`：只预热不执行动作——桥不在就拉起并等就绪，再发一次 `_ping` 确认能应答；返回 `{"ok":true,"warm":true,"already":false}`（已起则 `already:true`，秒回）。无副作用、不动窗口/预览，可与读 SKILL.md 并行发出，用来把桥冷启动藏进读文件的等待里。仅默认端口 47823 自动拉起；`--port N` 时只探测不拉起。
+- `wscall.exe --stop`：停桥 + helper + 动画器 + 预览窗；停后不要再调任何 `wscall` 动作（会重新拉桥）。
+- `wscall.exe --help`：用法速览。
+
+## 组件地图（轻量说明）
+
+- `dsh/cua-windows/`：DSH 原生窗口执行器（UIA/截图/后台消息输入，独立拷贝，不读写 DSH 安装目录）。
+- `dsh/animator/`：DSH D3D12 钴蓝高光边框（按需启动，60s 淡出）。
+- `bin/virtual-cursor.exe`：自研虚拟指针（点击穿透、不抢焦点、不移动真实鼠标；外观复刻 Codex 箭头：深黑 13 点矢量 + 白色 80% 描边 + #339cff fog 光晕，18px 原始尺寸，沿运动方向带倾斜转向与 0.53s 彗星光圈拖尾；动画细节见下文「虚拟指针与接管高光」）。
+- `bin/preview-host.exe`（源码 `src/preview-host.cs`）：统一预览宿主，一个 exe 两种模式：`--mode foreground`（单窗口 DWM 缩略预览，长边 360px，吸附/自由缩放/悬浮菜单）和 `--mode sandbox`（隔离桌面实时画面）。不再使用 PowerShell + Add-Type 现场编译。
+- `server.mjs`（技能根目录）：常驻桥（127.0.0.1:47823，空闲 600s 自退），转给原生执行器并接动画器、虚拟光标与预览宿主；支持 `sequence` 串行批量、策略门 `policy.json`、审计 `%LOCALAPPDATA%\win-do\audit.jsonl`。
+- `bin/winnative.exe`、`bin/winenum.exe`、`bin/sandboxd.exe`（源码在 `src/`）：原生窗口/截图/剪贴板/PrintWindow 辅助与隔离桌面助手；`lib/pure.mjs`/`lib/policy.mjs` 为纯函数与策略单测模块。
+
+## 隔离桌面模式（Win Do Sandbox）
+
+用户要求“开隔离桌面 / 后台跑别占我屏幕 / 别动我当前桌面”时使用；豆包“云电脑”属于客户端产品能力，本技能不能代为开通，仅能提示用户切换。
+
+```powershell
+$skills = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\.user_skills"
+$sd  = "$skills\win-do\bin\sandboxd.exe"
+$cli = "$skills\win-do\bin\wscall.exe"
+& $sd bridge 47824          # 起隔离桌面桥（WinSta0\WinDoSandbox），等待就绪并弹出实时预览窗
+& $sd run "C:\Windows\System32\notepad.exe"
+& $cli --port 47824 '{"action":"windows"}'
+```
+
+- **bridge 复用**：47824 已有桥时 `bridge` 只补开预览窗，不会清掉当前隔离桌面（返回 `reused:true`）；`bridge` 输出 `ready:true` 表示端口已可连，不用再固定 sleep 2–3 秒。
+- **隔离桌面启动应用**：`& $sd run '"<exe 完整路径>" [参数...]'`，整条命令行作为一个字符串参数；Edge 必须用独立用户目录 `$env:LOCALAPPDATA\win-do\sandbox-edge-profile`。单实例应用（已在本机运行的微信/QQ/豆包等）不适合隔离桌面。
+- **操作**：`& $cli --port 47824 '{"action":"windows"}'` → `snapshot`/`screenshot`/`click`/`setValue`/`typeText`… 流程同普通模式。隔离桌面不是活动桌面，截图自动回退原生 `printshot`，请统一用窗口 `screenshot {hwnd}`；不要用 `fullScreen:true`。隔离桌面内部的预览窗、高光、指针都只在隔离桌面内运行，不抢焦点。
+- **实时预览窗**：`sandboxd bridge` 会在用户本机桌面自动弹出 `preview-host.exe --mode sandbox --port 47824`（与前台预览同一宿主和交互：圆角、置顶、最小化、吸附↔自由缩放、位置记忆在 `%LOCALAPPDATA%\win-do\sandbox_preview_state.txt`）。画面由后台线程约每 0.36s 请求一次 `liveframe`，最小化时暂停拉帧；隔离桌面暂无窗口时显示等待提示。用户手动关掉后需要重开：**运行 `& $sd preview 47824`**（或直接启动 `bin\preview-host.exe --mode sandbox --port 47824`）；**不要重跑 `sandboxd bridge`**（那会新建会话并清空现场）。
+- **收尾（必做）**：
+  - `& $sd finish ok 47824`：任务已完成 → 关闭实时/静态预览、停桥、结束隔离桌面全部进程并等待桌面销毁（必须 `cleanup.desktopClosed:true`），清理本次截图、`sandbox_last.json`、`sandbox_shots.txt`、`sandbox-pids.txt`、`sandbox_live.png`、预览 PID/停止标记、临时 Edge profile；不再打开任何预览窗。预览位置偏好文件保留。
+  - `& $sd finish incomplete 47824`：任务未完成 → 关闭实时预览、停桥/清桌面/清 profile 后，自动在本机桌面弹出静态预览窗 `sandbox-preview.ps1` 显示最后一张截图（拖动可移，点 ✕ 或 Esc 关闭，关闭时删除该截图与状态；隔离期间至少截一张图留底）；旧的静态预览会在下次 `bridge`/`destroy`/`finish ok` 时自动关闭。
+  - 按实际结果选 `ok` 或 `incomplete`；完成后 `& $sd status` 应为 `{"desktopExists":false,"windows":0}`；如本机桥开过再 `& $cli --stop`；最后复查 47823/47824 无监听，无 `node`/`dsh-cua`/`animator`/`virtual-cursor`/`preview-host`/`sandbox-preview.ps1` 残留。

@@ -46,12 +46,57 @@ class WSCall
         if (stopping) payload = "{\"action\":\"stop\"}";
         else if (args[0] == "--help" || args[0] == "-h")
         {
-            Console.WriteLine("wscall.exe '<json>'   send one action to the win-do bridge\nwscall.exe --stop     stop bridge/helper/animator/preview");
+            Console.WriteLine("wscall.exe '<json>'   send one action to the win-do bridge\nwscall.exe --stop     stop bridge/helper/animator/preview\nwscall.exe --warm     pre-start the bridge without sending an action");
             return 0;
         }
         else payload = args[0];
 
         string serverJs = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "server.mjs"));
+        if (args[0] == "--warm" || args[0] == "-w")
+        {
+            // Pre-warm only: start the bridge if needed and confirm it answers a ping.
+            // Safe to run in parallel with reading SKILL.md; costs nothing when already warm.
+            TcpClient w = Connect();
+            bool already = w != null;
+            if (w == null && Port == 47823)
+            {
+                StartDaemon(serverJs);
+                DateTime wdl = DateTime.UtcNow.AddSeconds(10);
+                while (w == null && DateTime.UtcNow < wdl) { Thread.Sleep(80); w = Connect(); }
+            }
+            if (w == null)
+            {
+                Console.WriteLine("{\"ok\":false,\"warm\":false,\"error\":\"win-do bridge not reachable on 127.0.0.1:" + Port + "\"}");
+                return 0;
+            }
+            bool pong = false;
+            try
+            {
+                using (w)
+                using (NetworkStream ns = w.GetStream())
+                {
+                    byte[] ping = Encoding.UTF8.GetBytes("{\"_ping\":true}\n");
+                    ns.Write(ping, 0, ping.Length);
+                    ns.ReadTimeout = 3000;
+                    w.ReceiveTimeout = 3000;
+                    byte[] buf = new byte[256];
+                    string got = "";
+                    while (got.IndexOf('\n') < 0)
+                    {
+                        int n = ns.Read(buf, 0, buf.Length);
+                        if (n <= 0) break;
+                        got += Encoding.UTF8.GetString(buf, 0, n);
+                    }
+                    pong = got.IndexOf("pong", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch { }
+            Console.WriteLine(pong
+                ? "{\"ok\":true,\"warm\":true,\"already\":" + (already ? "true" : "false") + "}"
+                : "{\"ok\":false,\"warm\":false,\"error\":\"bridge reachable but ping failed\"}");
+            return 0;
+        }
+
         TcpClient client = Connect();
         if (client == null && !stopping && Port == 47823)
         {
