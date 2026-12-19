@@ -2084,7 +2084,11 @@ internal static class Program
                     string st = form.StatusJson();
                     if (st != lastStatus)
                     {
-                        File.WriteAllText(statusFile, st, new UTF8Encoding(false));
+                        // 原子写：先写临时文件再替换，避免桥轮询时读到半截 JSON
+                        string tmp = statusFile + ".tmp";
+                        File.WriteAllText(tmp, st, new UTF8Encoding(false));
+                        if (File.Exists(statusFile)) File.Replace(tmp, statusFile, null);
+                        else File.Move(tmp, statusFile);
                         lastStatus = st;
                     }
                 }

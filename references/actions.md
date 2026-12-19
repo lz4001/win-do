@@ -55,13 +55,13 @@
 
 标准：**谁抢走的不重要，动作结束必须把前台还给「操作前用户正在用的那个窗口」**（`prevFg`）。
 
-- 每个系统输入类动作（`typeText`/`paste`/`pressKey`/`scroll`/`click`/`drag`/`invoke`/`setValue`、`openUrl`、`show`/`activate`、`launch`）开始前记下当时的前台窗口 `prevFg`。
+- 每个系统输入类动作（`typeText`/`paste`/`pressKey`/`click`/`drag`/`invoke`/`setValue`、`openUrl`、`show`/`activate`、`launch`）开始前记下当时的前台窗口 `prevFg`。`scroll` 已走后台 `bgscroll` 消息，不触碰前台，无需记录与归还。
 - 动作结束后 `returnFocus`：当前前台还是 `prevFg` → 完事；当前前台属于「我们的」——目标窗口树、同 pid 的兄弟窗口、或预览窗 → `SetForegroundWindow(prevFg)` 重试最多 5 次（每次 70ms）并逐次确认；当前前台跟目标完全不沾边 → 认为用户自己切走了，不动。
 - **延迟守卫**：动作返回后 4.2 秒内每 130ms 看一眼；新标签页开始加载、刷新、浏览器自己 Activate 这类「晚几百毫秒才抢前台」的情况也会再还一次（守卫只看目标窗口树/预览窗，不碰同 pid 的其它窗口）。动作正在执行时（`guiBusy`）守卫不插手。
 - 用户自己切到别的窗口（前台不是目标窗口）永远不动，不会把用户的选择抢回来。
 
 ## 事件等待与失败码
 
-- 拒绝码：`invalid_argument` `policy_denied` `takeover_unavailable` `mouse_inject_unavailable` `app_launch_denied` `stale_snapshot` `stale_screenshot` `ambiguous_target` `unreachable` `window_unavailable` `timeout`。
+- 拒绝码：`invalid_argument` `policy_denied` `takeover_unavailable` `mouse_inject_unavailable` `app_launch_denied` `stale_snapshot` `stale_screenshot` `ambiguous_target` `unreachable` `window_unavailable` `timeout` `no_text`。
 - 批量 `sequence` 每步都过策略门，`readonly` 下嵌套写动作会被逐项拒绝（不能借 `sequence` 绕过）。
 - 桥配置：`%LOCALAPPDATA%\win-do\policy.json` 改完下一次请求即生效；`audit.jsonl` 每次调用追加一行（文本只记长度不记内容）。环境变量 `WIN_DO_IDLE_MS`（默认 600000）、`WIN_DO_SOFT_IDLE_MS`（默认 20000，仅非接管态兜底）、`WIN_DO_NO_IDLE=1` 可用于测试。

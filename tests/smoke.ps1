@@ -50,7 +50,7 @@ function Cleanup {
 }
 
 if (-not (Test-Path $sdExe)) { Fail 'missing bin\sandboxd.exe' }
-foreach ($f in @('SKILL.md','README.md','server.mjs','LICENSE','VERSION','src\preview-host.cs','src\sandboxd.cs','bin\preview-host.exe','bin\wscall.exe','recipes\index.json','references\actions.md')) {
+foreach ($f in @('SKILL.md','README.md','server.mjs','LICENSE','VERSION','src\preview-host.cs','src\sandboxd.cs','bin\preview-host.exe','bin\wscall.exe','bin\winnative.exe','bin\winenum.exe','bin\virtual-cursor.exe','recipes\index.json','references\actions.md')) {
   if (-not (Test-Path (Join-Path $root $f))) { Fail "missing $f" }
 }
 Pass 'required files present'
@@ -59,9 +59,13 @@ if ($skillLen -gt 20000) { Fail "SKILL.md is too large ($skillLen bytes)" }
 Pass "SKILL.md lightweight ($skillLen bytes)"
 $node = Get-Command node -ErrorAction SilentlyContinue
 if ($node) {
-  & node --check (Join-Path $root 'server.mjs') 2>$null
-  if ($LASTEXITCODE -ne 0) { Fail 'server.mjs syntax check failed' }
-  Pass 'server.mjs syntax ok'
+  foreach ($js in @('server.mjs','bin\browser-run.mjs','workflows\taobao-cart.mjs')) {
+    $p = Join-Path $root $js
+    if (-not (Test-Path $p)) { continue }
+    & node --check $p 2>$null
+    if ($LASTEXITCODE -ne 0) { Fail "$js syntax check failed" }
+  }
+  Pass 'node syntax ok (server/browser-run/workflows)'
 }
 
 if (ListenCount -gt 0 -or (PreviewHostCount -gt 0)) { Fail 'port 47824 or preview-host is busy; finish existing sandbox session first' }

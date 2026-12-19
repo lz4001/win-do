@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### 工程化优化（对外协议/参数/返回字段与触发规则不变）
+- 策略判定收口为单一 `ACTION_POLICY` 表（`classifyAction` / `readonlyAllowed` 共用），删除 clipboard 冗余三元分支（readonly 行为保持：仅放行 read/get）；校验类错误统一走 `fail(code, msg)`，补齐 invalid_argument / window_unavailable / unreachable 错误码。
+- 坐标空间换算 `resolvePointerSpace` 统一接入 `click`/`scroll`/`hover`/`mouseMove`/`drag`，不支持的 `space` 明确报 `invalid_argument`，不再静默按窗口坐标处理。
+- 预览窗空闲关闭统一为 `cleanupIdle` 单状态机（非接管 20s / 自由态 120s / `WIN_DO_NO_IDLE` 语义不变），删除 `resetIdle` 里的第二套定时器与失效的 `PREVIEW_IDLE_MS`。
+- `winnative.exe` 新增 `--serve` 常驻行协议（base64/TAB 分帧），`server.mjs` 维持单一长驻子进程替代每次冷启动（`WIN_DO_NATIVE_SERVE=0` 可禁用，管道异常自动退回一次性进程）；超时自动杀管重拉，避免队列错位。
+- 韧性：winenum 管道补 `stdin error` 监听、超时清队重启；`CuaHelper.rpc` 加内部串行链防单槽 pending 被并发覆盖；`virtual-cursor.exe` 加命名互斥单实例；`preview-host.exe` 状态文件改原子写；关闭 helper/动画器/指针改为等退出事件替代固定 sleep。
+- 清理死代码与冗余：删除 `CuaAnimator.point`、scroll 迁移后的 `isSystemTouch`/`onPrepare`/`fallbackPointer` 残留分支、liveframe 重复的 `getAppForRow`、`startServer` 相同分支、截图尺寸手工读 PNG 头（改复用 `img` 返回值）；`status.queue` 改为真实待处理队列深度；更新过时的文件头注释。
+- 文档：修正虚拟指针“固定朝向”为实际沿运动方向倾斜转向；`SKILL.md` 收敛重复的指针说明、收尾检查改为按进程路径判定避免误伤用户自己的 DSH 进程；`actions.md` 前台归还清单去掉已后台化的 `scroll`、错误码补 `no_text`。
+- `tests/smoke.ps1` 增补 winnative/winenum/virtual-cursor 存在性检查与 `browser-run.mjs`/`workflows/taobao-cart.mjs` 语法检查。
+
 ### 虚拟指针：点击反馈可视化 + 后台滚动不抢前台
 - 修复 `ripples` 只创建/清理却从未绘制的问题：新增 `DrawRipples`，点击/滚动/拖拽在落点画单圈 `#339cff` 细环（半径 5→26px、260ms 淡出、低透明度）。
 - 按压缩放改为清晰可辨的轻量反馈：`1.0→0.91`（response 0.18 / damping 0.72），按住 120ms 后带轻微回弹归位；按压缩放不再作用于普通 `move/hover`。

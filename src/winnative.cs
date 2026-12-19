@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -553,7 +554,44 @@ class WinNative
     [STAThread]
     static void Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--serve")
+        {
+            // 常驻模式（桥维护一个长期子进程，按行收发，避免每次动作冷启动 .NET 进程）：
+            // 请求行 = base64(UTF-8 参数) 用 TAB 连接（避免文本参数里的换行/制表符破坏帧界）；
+            // 响应行 = 单行 JSON（与一次性命令行输出一致）。
+            var utf8 = new UTF8Encoding(false);
+            var reader = new StreamReader(Console.OpenStandardInput(), utf8);
+            var writer = new StreamWriter(Console.OpenStandardOutput(), utf8);
+            writer.AutoFlush = true;
+            var realOut = Console.Out;
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                if (line.Length == 0) continue;
+                string[] enc = line.Split('\t');
+                string[] parts = new string[enc.Length];
+                for (int i = 0; i < enc.Length; i++)
+                {
+                    try { parts[i] = Encoding.UTF8.GetString(Convert.FromBase64String(enc[i])); }
+                    catch { parts[i] = enc[i]; }
+                }
+                var sw = new StringWriter();
+                Console.SetOut(sw);
+                try { Exec(parts); }
+                catch (Exception ex) { sw.Write("{\"ok\":false,\"code\":\"action_failed\",\"error\":" + Q(ex.Message) + "}"); }
+                finally { Console.SetOut(realOut); }
+                string outp = sw.ToString().TrimEnd('\r', '\n');
+                if (outp.IndexOf('\n') >= 0 || outp.IndexOf('\r') >= 0) outp = outp.Replace("\r", "").Replace("\n", " ");
+                writer.WriteLine(outp);
+            }
+            return;
+        }
         Console.OutputEncoding = Encoding.UTF8;
+        Exec(args);
+    }
+
+    static void Exec(string[] args)
+    {
         if (args.Length == 0) { Console.WriteLine("{\"ok\":false,\"error\":\"no command\"}"); return; }
         string cmd = args[0].ToLowerInvariant();
         string[] rest = new string[Math.Max(0, args.Length - 1)];

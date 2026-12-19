@@ -1744,13 +1744,28 @@ void PollAttachedWindow(double now)
     {
         bool capture = false;
         foreach (string a in args) if (a == "--capture") capture = true;
-        VirtualCursorApp app = new VirtualCursorApp(capture);
+        Mutex single = null;
+        bool created = false;
         try
         {
-            app.CreateOverlay();
-            app.StartInputThread();
-            app.RunLoop();
+            try { single = new Mutex(true, "Local\\WinDoVirtualCursor", out created); } catch { created = true; }
+            if (!created) return; // 已有实例在运行：静默退出，避免叠加两个指针覆盖层
+            VirtualCursorApp app = new VirtualCursorApp(capture);
+            try
+            {
+                app.CreateOverlay();
+                app.StartInputThread();
+                app.RunLoop();
+            }
+            finally { app.DisposeAll(); }
         }
-        finally { app.DisposeAll(); }
+        finally
+        {
+            if (single != null)
+            {
+                try { if (created) single.ReleaseMutex(); } catch { }
+                try { single.Dispose(); } catch { }
+            }
+        }
     }
 }

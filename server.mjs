@@ -1,6 +1,7 @@
 // win-do DSH-native bridge
-// 直接驱动 DSH 的 dsh-cua-windows.exe（原生窗口级 CUA）与 dsh-cua-animator.exe（D3D12 边框/虚拟指针）。
-// 两个 exe 均为独立拷贝，运行时不读写 DSH 安装目录，也不连接 DSH 的 helper 实例。
+// 协调 DSH 的 dsh-cua-windows.exe（原生窗口级 CUA）、dsh-cua-animator.exe（D3D12 钴蓝边框）、
+// bin/virtual-cursor.exe（虚拟指针）、bin/preview-host.exe（预览宿主）与 bin/winnative.exe / bin/winenum.exe（原生辅助）。
+// dsh 下两个 exe 均为独立拷贝，运行时不读写 DSH 安装目录，也不连接 DSH 的 helper 实例。
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs';
@@ -14,7 +15,6 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.WIN_DO_PORT || 47823);
 const HOST = '127.0.0.1';
 const IDLE_MS = Number(process.env.WIN_DO_IDLE_MS || 600000);
-const PREVIEW_IDLE_MS = Number(process.env.WIN_DO_PREVIEW_IDLE_MS || 60000);
 const OWNER = 'doubao';
 
 const CUA_DIR = path.join(HERE, 'dsh', 'cua-windows');
@@ -56,6 +56,7 @@ class CuaHelper {
     this.connected = false;
     this.closing = false;
     this.errTail = '';
+    this.rpcChain = Promise.resolve();
   }
 
   isReady() { return this.connected && !!this.sock && !this.sock.destroyed; }
@@ -74,7 +75,7 @@ class CuaHelper {
     this.closing = false;
     this.buf = '';
     this.connected = false;
-    if (!fs.existsSync(CUA_EXE)) throw new Error('缺少本地 dsh-cua-windows.exe，请重新复制 DSH 原生组件');
+    if (!fs.existsSync(CUA_EXE)) throw fail('unreachable', '缺少本地 dsh-cua-windows.exe，请重新复制 DSH 原生组件');
     const runtimeKey = crypto.createHash('sha256').update(fs.readFileSync(CUA_EXE)).digest('hex');
     const instanceId = crypto.randomBytes(16).toString('hex');
     const args = [
@@ -234,7 +235,8 @@ class CuaHelper {
   }
 
   rpc(method, params = {}, opts = {}) {
-    return new Promise((resolve, reject) => {
+    // helper 协议只有一个在途请求槽位：这里用内部链串行化，防止并发调用互相覆盖 pending。
+    const run = () => new Promise((resolve, reject) => {
       const id = crypto.randomUUID();
       const timeoutMs = opts.timeoutMs || 60000;
       const timer = setTimeout(() => {
@@ -254,6 +256,9 @@ class CuaHelper {
         reject(e);
       }
     });
+    const next = this.rpcChain.then(run, run);
+    this.rpcChain = next.catch(() => {});
+    return next;
   }
 
   async call(method, params, opts) {
@@ -271,7 +276,7 @@ class CuaHelper {
         throw e;
       }
     }
-    throw new Error('dsh-cua-windows helper 未就绪');
+    throw fail('unreachable', 'dsh-cua-windows helper 未就绪');
   }
 
   async close() {
@@ -281,15 +286,23 @@ class CuaHelper {
     this.sock = null;
     this.child = null;
     this.connected = false;
+    const waitClose = (emitter, ms) => new Promise(r => {
+      if (!emitter) return r();
+      let done = false;
+      const fin = () => { if (!done) { done = true; clearTimeout(t); r(); } };
+      const t = setTimeout(fin, ms);
+      try { emitter.once('close', fin); emitter.once('exit', fin); } catch { fin(); }
+    });
+    const exited = child ? waitClose(child, 400) : Promise.resolve();
     if (sock && !sock.destroyed) {
       try { sock.write('{"type":"close"}\n'); } catch {}
-      await new Promise(r => setTimeout(r, 400));
+      await new Promise(r => { const t = setTimeout(r, 400); try { sock.once('close', () => { clearTimeout(t); r(); }); } catch { clearTimeout(t); r(); } });
       try { sock.destroy(); } catch {}
     }
     if (child) {
       try { child.stdin.end(); } catch {}
-      await new Promise(r => setTimeout(r, 300));
-      try { child.kill(); } catch {}
+      await Promise.race([exited, new Promise(r => setTimeout(r, 450))]);
+      try { if (child.exitCode === null) child.kill(); } catch {}
     }
   }
 }
@@ -371,18 +384,7 @@ class CuaAnimator {
     });
   }
 
-  // Pointer coordinates are physical pixels relative to the target window.
-  point(windowId, pointer, timeoutMs = 6000) {
-    if (!pointer || typeof pointer.x !== 'number' || typeof pointer.y !== 'number') return Promise.resolve();
-    if (!Number.isFinite(pointer.x) || !Number.isFinite(pointer.y)) return Promise.resolve();
-    let gesture = pointer.gesture;
-    if (!gesture || typeof gesture !== 'object') gesture = { kind: 'move' };
-    const payload = { x: pointer.x, y: pointer.y, gesture };
-    return this.request('point', {
-      owner: OWNER, window: String(windowId), pointer: payload, timeoutMs,
-    }, 2 * timeoutMs + 2000);
-  }
-
+  // 指针绘制已迁到 bin/virtual-cursor.exe（见 VirtualCursor），动画器只负责窗口边框高亮。
   settle(windowId) {
     if (!windowId) return Promise.resolve();
     return this.request('settle', { owner: OWNER, window: String(windowId) }, 3000);
@@ -413,7 +415,7 @@ class CuaAnimator {
     if (!proc) return;
     try { await this.clear(); } catch {}
     try { proc.stdin.end(); } catch {}
-    await new Promise(r => setTimeout(r, 250));
+    if (proc.exitCode === null) await new Promise(r => { const t = setTimeout(r, 250); try { proc.once('exit', () => { clearTimeout(t); r(); }); } catch { clearTimeout(t); r(); } });
     try { proc.kill(); } catch {}
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.resolve(); }
     this.pending.clear();
@@ -586,7 +588,7 @@ class VirtualCursor {
     if (!proc) return;
     try { proc.stdin.write(JSON.stringify({ op: 'quit' }) + '\n'); } catch {}
     try { proc.stdin.end(); } catch {}
-    await new Promise(r => setTimeout(r, 120));
+    if (proc.exitCode === null) await new Promise(r => { const t = setTimeout(r, 120); try { proc.once('exit', () => { clearTimeout(t); r(); }); } catch { clearTimeout(t); r(); } });
     try { proc.kill(); } catch {}
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false }); }
     this.pending.clear();
@@ -723,29 +725,11 @@ class PreviewManager {
   }
 
   resetIdle() {
+    // 空闲关闭统一由 cleanupIdle（2s 轮询 + attached/detached 阈值）一处判定，
+    // 这里只记录最近活跃时间，避免两套定时逻辑互相打架。
     const e = this.entry;
     if (!e) return;
     e.lastTouch = Date.now();
-    clearTimeout(e.timer);
-    const schedule = (delay) => {
-      e.timer = setTimeout(() => {
-        if (this.entry !== e) return;
-        let detached = false;
-        try {
-          const st = JSON.parse(fs.readFileSync(e.statusFile, 'utf8'));
-          detached = st.detached === true;
-          e.detached = detached;
-        } catch {}
-        // Detached mode is an explicit independent floating window; do not
-        // auto-close it merely because the AI has been idle.
-        if (detached) {
-          schedule(PREVIEW_IDLE_MS);
-          return;
-        }
-        this.stopEntry(e);
-      }, delay);
-    };
-    schedule(PREVIEW_IDLE_MS);
   }
 
   cleanupFiles(e) {
@@ -861,8 +845,82 @@ function fail(code, message) {
   e.code = code;
   return e;
 }
+// winnative 常驻管道（--serve）：避免每个动作都冷启动一个 .NET 进程（wait 轮询等高频路径收益最大）
+const NATIVE_SERVE = process.env.WIN_DO_NATIVE_SERVE !== '0';
+let nativePipe = null;
+const nativeQueue = [];
+let nativeBuf = '';
+function ensureNativePipe() {
+  if (nativePipe && nativePipe.exitCode === null && !nativePipe.killed && nativePipe.stdin && !nativePipe.stdin.destroyed) return nativePipe;
+  const proc = spawn(WINNATIVE_EXE, ['--serve'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+  nativeBuf = '';
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', chunk => {
+    nativeBuf += chunk;
+    let nl;
+    while ((nl = nativeBuf.indexOf('\n')) >= 0) {
+      const line = nativeBuf.slice(0, nl).trim();
+      nativeBuf = nativeBuf.slice(nl + 1);
+      const p = nativeQueue.shift();
+      if (p) p.resolve(line);
+    }
+  });
+  const failAll = (msg) => {
+    if (nativePipe === proc) { nativePipe = null; nativeBuf = ''; }
+    while (nativeQueue.length) { const p = nativeQueue.shift(); p.reject(new Error(msg)); }
+  };
+  proc.on('exit', () => failAll('winnative pipe exited'));
+  proc.on('error', () => failAll('winnative pipe spawn error'));
+  proc.stdin.on('error', () => failAll('winnative pipe write failed'));
+  nativePipe = proc;
+  return proc;
+}
+function nativeServeCall(args, timeout) {
+  return new Promise((resolve, reject) => {
+    let proc;
+    try { proc = ensureNativePipe(); } catch (e) { reject(e); return; }
+    const entry = { timer: null, resolve: null, reject: null };
+    entry.resolve = (v) => { clearTimeout(entry.timer); resolve(v); };
+    entry.reject = (e) => { clearTimeout(entry.timer); reject(e); };
+    entry.timer = setTimeout(() => {
+      const idx = nativeQueue.indexOf(entry);
+      if (idx < 0) return;
+      // 超时/卡死：杀掉管道并拒绝所有排队请求，下一次调用重新拉起，避免响应错位
+      try { proc.kill(); } catch {}
+      if (nativePipe === proc) { nativePipe = null; nativeBuf = ''; }
+      while (nativeQueue.length) { const p = nativeQueue.shift(); p.reject(new Error(`native ${args[0]} 超时 (${timeout}ms)`)); }
+    }, timeout);
+    nativeQueue.push(entry);
+    const payload = args.map(v => Buffer.from(String(v), 'utf8').toString('base64')).join('\t') + '\n';
+    try { proc.stdin.write(payload); } catch (e) {
+      const idx = nativeQueue.indexOf(entry);
+      if (idx >= 0) nativeQueue.splice(idx, 1);
+      entry.reject(e);
+    }
+  });
+}
 async function nativeCall(args, timeout = 8000) {
   if (!fs.existsSync(WINNATIVE_EXE)) throw fail('unreachable', '缺少 bin/winnative.exe，请先编译 src/winnative.cs');
+  if (NATIVE_SERVE) {
+    let raw = null;
+    try {
+      raw = await nativeServeCall(args, timeout);
+    } catch (e) {
+      const msg = String((e && e.message) || '');
+      if (/超时/.test(msg)) throw e;
+      // 管道不可用（退出/写失败/spawn 失败）：退回一次性进程兜底，保证功能不中断
+      try {
+        nativePipe = null;
+        const r = await execFileAsync(WINNATIVE_EXE, args.map(v => String(v)), {
+          windowsHide: true, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout,
+        });
+        raw = r.stdout;
+      } catch { throw e; }
+    }
+    let obj;
+    try { obj = JSON.parse(String(raw || '').trim()); } catch { throw fail('action_failed', 'winnative 输出异常: ' + String(raw).slice(0, 200)); }
+    return obj;
+  }
   const { stdout } = await execFileAsync(WINNATIVE_EXE, args.map(v => String(v)), {
     windowsHide: true, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout,
   });
@@ -941,7 +999,7 @@ function normalizeHwnd(v) {
 
 async function enumerateWindows(force = false) {
   if (!force && Date.now() - windowCache.ts < 2000 && windowCache.rows.length) return windowCache.rows;
-  if (!fs.existsSync(WINENUM_EXE)) throw new Error('缺少 bin/winenum.exe');
+  if (!fs.existsSync(WINENUM_EXE)) throw fail('unreachable', '缺少 bin/winenum.exe');
   const { stdout } = await execFileAsync(WINENUM_EXE, [], { windowsHide: true, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 5000 });
   let rows = [];
   try { rows = JSON.parse(stdout); } catch { rows = []; }
@@ -955,12 +1013,12 @@ async function enumerateWindows(force = false) {
 
 async function findWindow(hwnd, force = false) {
   const key = normalizeHwnd(hwnd);
-  if (!key) throw new Error('缺少 hwnd');
+  if (!key) throw fail('invalid_argument', '缺少 hwnd');
   cursor.warm();
   let rows = (force || Date.now() - windowCache.ts >= 2000) ? await enumerateWindows(true) : windowCache.rows;
   let hit = rows.find(r => r.hwnd === key);
   if (!hit) { rows = await enumerateWindows(true); hit = rows.find(r => r.hwnd === key); }
-  if (!hit) throw new Error(`未找到窗口 hwnd=${key}（窗口可能已关闭或不可见，先调用 windows 刷新）`);
+  if (!hit) throw fail('window_unavailable', `未找到窗口 hwnd=${key}（窗口可能已关闭或不可见，先调用 windows 刷新）`);
   return hit;
 }
 
@@ -1010,7 +1068,7 @@ async function getAppForRow(row) {
       }
     } catch (e) { lastErr = e; }
   }
-  throw lastErr || new Error(`未找到窗口 hwnd=${hwnd} 所属的应用`);
+  throw lastErr || fail('window_unavailable', `未找到窗口 hwnd=${hwnd} 所属的应用`);
 }
 
 // ---- foreground save/restore for system-input actions ----------------------
@@ -1023,7 +1081,7 @@ async function getAppForRow(row) {
 let winenumPipe = null;
 const winenumQueue = [];
 function ensureWinEnumPipe() {
-  if (winenumPipe && winenumPipe.exitCode === null && !winenumPipe.killed) return winenumPipe;
+  if (winenumPipe && winenumPipe.exitCode === null && !winenumPipe.killed && winenumPipe.stdin && !winenumPipe.stdin.destroyed) return winenumPipe;
   const proc = spawn(WINENUM_EXE, ['--serve'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
   let buf = '';
   proc.stdout.setEncoding('utf8');
@@ -1037,25 +1095,40 @@ function ensureWinEnumPipe() {
       if (p) p.resolve(line);
     }
   });
-  proc.on('exit', () => {
+  const failAll = (msg) => {
     if (winenumPipe === proc) winenumPipe = null;
-    while (winenumQueue.length) { const p = winenumQueue.shift(); p.reject(new Error('winenum pipe exited')); }
-  });
-  proc.on('error', () => { if (winenumPipe === proc) winenumPipe = null; });
+    while (winenumQueue.length) { const p = winenumQueue.shift(); p.reject(new Error(msg)); }
+  };
+  proc.on('exit', () => failAll('winenum pipe exited'));
+  proc.on('error', () => failAll('winenum pipe spawn error'));
+  proc.stdin.on('error', () => failAll('winenum pipe write failed'));
   winenumPipe = proc;
   return proc;
 }
 function winenumReq(cmd) {
   return new Promise((resolve, reject) => {
-    try {
-      const proc = ensureWinEnumPipe();
-      const timer = setTimeout(() => reject(new Error('winenum pipe timeout')), 800);
-      winenumQueue.push({
-        resolve: (v) => { clearTimeout(timer); resolve(v); },
-        reject: (e) => { clearTimeout(timer); reject(e); },
-      });
-      proc.stdin.write(cmd + '\n');
-    } catch (e) { reject(e); }
+    let proc;
+    try { proc = ensureWinEnumPipe(); } catch (e) { reject(e); return; }
+    let timer = null;
+    let settled = false;
+    const entry = {
+      resolve: (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); },
+      reject: (e) => { if (settled) return; settled = true; clearTimeout(timer); reject(e); },
+    };
+    timer = setTimeout(() => {
+      if (settled) return;
+      // 超时说明管道可能卡死或丢响应：杀掉管道并清空队列，下一次请求自动重拉，避免响应错位
+      try { proc.kill(); } catch {}
+      if (winenumPipe === proc) winenumPipe = null;
+      while (winenumQueue.length) { const p = winenumQueue.shift(); p.reject(new Error('winenum pipe timeout')); }
+      entry.reject(new Error('winenum pipe timeout'));
+    }, 800);
+    winenumQueue.push(entry);
+    try { proc.stdin.write(cmd + '\n'); } catch (e) {
+      const idx = winenumQueue.indexOf(entry);
+      if (idx >= 0) winenumQueue.splice(idx, 1);
+      entry.reject(e);
+    }
   });
 }
 async function getForegroundHwnd() {
@@ -1158,7 +1231,8 @@ function armForegroundGuard(row, prevFg) {
 }
 function isSystemTouch(method, args) {
   if (args && args.useSystemInput === true) return true;
-  return method === 'scroll' || method === 'typeText' || method === 'paste' || method === 'pressKey' || method === 'sendKeyEvent' || method === 'setValue' || method === 'invoke' || method === 'click' || method === 'drag';
+  // scroll 已改走后台 PostMessage（bgscroll），不再经 windowCall 触碰前台
+  return method === 'typeText' || method === 'paste' || method === 'pressKey' || method === 'sendKeyEvent' || method === 'setValue' || method === 'invoke' || method === 'click' || method === 'drag';
 }
 
 function resolvePointerSpace(row, args) {
@@ -1185,7 +1259,8 @@ function resolvePointerSpace(row, args) {
     for (const k of ['y', 'fromY', 'toY']) if (typeof args[k] === 'number') out[k] = Math.round(args[k] - oy);
     return out;
   }
-  return args;
+  if (space !== 'window' && space !== 'pixels') throw fail('invalid_argument', `unsupported space '${space}' (use image|screen)`);
+  return out;
 }
 
 function buildWindowActionParams(row, args) {
@@ -1217,10 +1292,6 @@ function fallbackPointer(method, args) {
     }
     return null;
   }
-  if (method === 'scroll') {
-    if (typeof args.x === 'number' && typeof args.y === 'number') return { x: args.x, y: args.y, gesture: { kind: 'scroll' } };
-    return null;
-  }
   return null;
 }
 
@@ -1239,21 +1310,17 @@ async function windowCall(row, method, params, args = {}, pointerMethod = false)
     result = await helper.call(method, params, {
       prepare: !!pointerMethod,
       onPrepare: pointerMethod ? async (frame) => {
-        // 所有带位置的鼠标动作都驱动虚拟指针：点击/拖动/悬停移动/滚动；动作在移动动画完成后才执行。
-        if (method !== 'click' && method !== 'drag' && method !== 'mouseMove' && method !== 'scroll') return;
+        // 带位置的鼠标动作（click/drag/hover/mouseMove）驱动虚拟指针：移动动画完成后才执行动作。
+        if (method !== 'click' && method !== 'drag' && method !== 'mouseMove') return;
         let ptr = frame && frame.pointer ? frame.pointer : null;
         if (!ptr) ptr = fallback;
         if (!ptr || typeof ptr.x !== 'number' || typeof ptr.y !== 'number') return;
         if (!ptr.gesture || typeof ptr.gesture !== 'object') {
           ptr = Object.assign({}, ptr, method === 'click'
             ? { gesture: { kind: 'click', count: Number(args.clickCount) || 1, holdMs: Number(args.holdMs) || 0 } }
-            : method === 'scroll'
-              ? { gesture: { kind: 'scroll' } }
-              : method === 'drag'
-                ? { gesture: { kind: 'drag', toX: Number(args.toX), toY: Number(args.toY), durationMs: Number(args.durationMs) || 360 } }
-                : { gesture: { kind: 'move' } });
-        } else if (method === 'scroll') {
-          ptr = Object.assign({}, ptr, { gesture: { kind: 'scroll' } });
+            : method === 'drag'
+              ? { gesture: { kind: 'drag', toX: Number(args.toX), toY: Number(args.toY), durationMs: Number(args.durationMs) || 360 } }
+              : { gesture: { kind: 'move' } });
         }
         await cursor.point(row, ptr, 6000);
       } : undefined,
@@ -1311,7 +1378,7 @@ async function handleActionInner(args) {
     if (isSequence) { out.completed = completed; out.refusedAt = refusedAt >= 0 ? refusedAt : undefined; }
     return out;
   }
-  if (!action) throw new Error('缺少 action');
+  if (!action) throw fail('invalid_argument', '缺少 action');
   if (args.hwnd) sandboxLastHwnd = String(args.hwnd);
   const rowCache = async () => {
     const row = await findWindow(args.hwnd || args.windowId);
@@ -1420,7 +1487,6 @@ async function handleActionInner(args) {
         let row = rows.find(r => sandboxLastHwnd && String(r.hwnd) === sandboxLastHwnd);
         if (!row) row = rows.find(r => r.foreground);
         if (!row) row = rows.slice().sort((a, b) => ((b.bounds?.width || 0) * (b.bounds?.height || 0)) - ((a.bounds?.width || 0) * (a.bounds?.height || 0)))[0];
-        try { await getAppForRow(row); } catch {}
         const outFile = path.join(STATE_DIR, 'sandbox_live.png');
         const tmpFile = path.join(STATE_DIR, `sandbox_live_${process.pid}_tmp.png`);
         let got = false;
@@ -1480,6 +1546,7 @@ async function handleActionInner(args) {
       const bounds = res.bounds || row.bounds || { x: 0, y: 0, width: res.pixelWidth, height: res.pixelHeight };
       let srcW = res.pixelWidth, srcH = res.pixelHeight;
       let scale = 1, originX = 0, originY = 0, regionApplied = null;
+      let imgInfo = null;
       const wantRegion = Array.isArray(args.region) && args.region.length === 4;
       if (wantRegion || maxWidth || maxEdge) {
         let cx = 0, cy = 0, cw = srcW, ch = srcH;
@@ -1494,17 +1561,15 @@ async function handleActionInner(args) {
           regionApplied = [bounds.x + cx, bounds.y + cy, cw, ch];
         }
         finalFile = path.join(SHOT_DIR, `${ts}-${row.windowId}-edit.png`);
-        const img = await nativeCall(['img', rawFile, finalFile, cx, cy, cw, ch, maxWidth, maxEdge]);
-        if (!img.ok) throw fail(img.code || 'action_failed', img.error || 'image processing failed');
-        srcW = cw; srcH = ch; scale = img.scale || 1; originX = cx; originY = cy;
+        imgInfo = await nativeCall(['img', rawFile, finalFile, cx, cy, cw, ch, maxWidth, maxEdge]);
+        if (!imgInfo.ok) throw fail(imgInfo.code || 'action_failed', imgInfo.error || 'image processing failed');
+        srcW = cw; srcH = ch; scale = imgInfo.scale || 1; originX = cx; originY = cy;
         try { fs.unlinkSync(rawFile); } catch {}
       }
-      const finalSize = finalFile === rawFile ? { width: res.pixelWidth, height: res.pixelHeight } : await (async () => {
-        const st = fs.statSync(finalFile);
-        const bw = fs.readFileSync(finalFile);
-        const w = bw.readUInt32BE(16), h = bw.readUInt32BE(20);
-        return { width: w, height: h, st };
-      })();
+      // img 已用 System.Drawing 读出新尺寸，直接用返回值，不再读整个 PNG 解析文件头
+      const finalSize = finalFile === rawFile
+        ? { width: res.pixelWidth, height: res.pixelHeight }
+        : { width: imgInfo.width, height: imgInfo.height };
       const shotId = path.basename(finalFile, '.png');
       const screenRect = { x: bounds.x + originX, y: bounds.y + originY, width: srcW, height: srcH };
       const entry = { ts, path: finalFile, width: finalSize.width, height: finalSize.height, scale, windowId: String(row.windowId), bounds, originX, originY };
@@ -1543,17 +1608,19 @@ async function handleActionInner(args) {
     case 'mouseMove':
     case 'mousemove': {
       const row = await rowCache();
-      const p = buildWindowActionParams(row, args);
-      if (args.elementId) { if (!args.snapshotId) throw new Error('elementId 需要 snapshotId'); }
-      else if (typeof args.x !== 'number' || typeof args.y !== 'number') throw new Error('hover 需要 x/y');
-      const res = await windowCall(row, 'mouseMove', p, args, true);
+      const a = resolvePointerSpace(row, args);
+      const p = buildWindowActionParams(row, a);
+      if (a.elementId) { if (!a.snapshotId) throw fail('invalid_argument', 'elementId 需要 snapshotId'); }
+      else if (typeof a.x !== 'number' || typeof a.y !== 'number') throw fail('invalid_argument', 'hover 需要 x/y');
+      const res = await windowCall(row, 'mouseMove', p, a, true);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'drag': {
       const row = await rowCache();
-      const p = buildWindowActionParams(row, args);
-      if ([args.fromX, args.fromY, args.toX, args.toY].some(v => typeof v !== 'number')) throw new Error('drag 需要 fromX/fromY/toX/toY');
-      const res = await windowCall(row, 'drag', p, args, true);
+      const a = resolvePointerSpace(row, args);
+      const p = buildWindowActionParams(row, a);
+      if ([a.fromX, a.fromY, a.toX, a.toY].some(v => typeof v !== 'number')) throw fail('invalid_argument', 'drag 需要 fromX/fromY/toX/toY');
+      const res = await windowCall(row, 'drag', p, a, true);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'scroll': {
@@ -1585,14 +1652,14 @@ async function handleActionInner(args) {
     case 'type':
     case 'typeText': {
       const row = await rowCache();
-      if (typeof args.text !== 'string') throw new Error('type 需要 text');
+      if (typeof args.text !== 'string') throw fail('invalid_argument', 'type 需要 text');
       const p = { appHandle: row.appHandle, windowId: row.windowId, text: args.text };
       const res = await windowCall(row, 'typeText', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'paste': {
       const row = await rowCache();
-      if (typeof args.text !== 'string') throw new Error('paste 需要 text');
+      if (typeof args.text !== 'string') throw fail('invalid_argument', 'paste 需要 text');
       const p = { appHandle: row.appHandle, windowId: row.windowId, text: args.text };
       if (args.format) p.format = args.format;
       const res = await windowCall(row, 'paste', p, args, false);
@@ -1601,28 +1668,28 @@ async function handleActionInner(args) {
     case 'key':
     case 'pressKey': {
       const row = await rowCache();
-      if (!args.key) throw new Error('key 需要 key');
+      if (!args.key) throw fail('invalid_argument', 'key 需要 key');
       const p = buildWindowActionParams(row, args);
       const res = await windowCall(row, 'pressKey', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'sendKeyEvent': {
       const row = await rowCache();
-      if (!args.key || !args.direction) throw new Error('sendKeyEvent 需要 key/direction');
+      if (!args.key || !args.direction) throw fail('invalid_argument', 'sendKeyEvent 需要 key/direction');
       const p = buildWindowActionParams(row, args);
       const res = await windowCall(row, 'sendKeyEvent', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'invoke': {
       const row = await rowCache();
-      if (!args.snapshotId || !args.elementId) throw new Error('invoke 需要 snapshotId + elementId');
+      if (!args.snapshotId || !args.elementId) throw fail('invalid_argument', 'invoke 需要 snapshotId + elementId');
       const p = buildWindowActionParams(row, args);
       const res = await windowCall(row, 'invoke', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'setValue': {
       const row = await rowCache();
-      if (!args.snapshotId || !args.elementId || args.value === undefined) throw new Error('setValue 需要 snapshotId + elementId + value');
+      if (!args.snapshotId || !args.elementId || args.value === undefined) throw fail('invalid_argument', 'setValue 需要 snapshotId + elementId + value');
       const p = buildWindowActionParams(row, args);
       const res = await windowCall(row, 'setValue', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
@@ -1652,10 +1719,10 @@ async function handleActionInner(args) {
       let selector = args.selector || args.exe || '';
       if (!selector) {
         const q = String(args.app || '').toLowerCase();
-        if (!q) throw new Error('launch 需要 selector / exe / app');
+        if (!q) throw fail('invalid_argument', 'launch 需要 selector / exe / app');
         const apps = await helper.call('listApps', {});
         const found = apps.find(a => String(a.id).toLowerCase() === q || String(a.name).toLowerCase().includes(q));
-        if (!found) throw new Error('未找到要启动的应用，请传 exe 绝对路径或 selector');
+        if (!found) throw fail('invalid_argument', '未找到要启动的应用，请传 exe 绝对路径或 selector');
         selector = found.id;
       }
       const cfg = getConfig();
@@ -1686,7 +1753,7 @@ async function handleActionInner(args) {
       // be most recently active — wrong when the user has several).
       const row = await rowCache();
       const url = String(args.url || '').trim();
-      if (!url) throw new Error('openUrl 需要 url');
+      if (!url) throw fail('invalid_argument', 'openUrl 需要 url');
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const keyCall = async (key, modifiers) => {
         const ka = { key };
@@ -1953,7 +2020,7 @@ async function handleActionInner(args) {
         ok: true, pid: process.pid, port: PORT,
         engine: 'dsh-cua-native', helperReady: helper.isReady(), animatorRunning: animator.isRunning(), cursorRunning: cursor.isRunning(), cursorLastMoveMs: cursor.lastMoveMs,
         previews: previews.activeHwnds(),
-        focus: animator.lastFocus || '', queue: 0,
+        focus: animator.lastFocus || '', queue: queueDepth,
         lease: lease ? Object.assign({}, lease, { remainingMs: Math.max(0, lease.expiresAt - now) }) : null,
         policy: cfg.policy,
         gates: { takeoverAllowed: !!cfg.takeoverAllowed, mouseInjectAllowed: !!cfg.mouseInjectAllowed, keyInjectAllowed: !!cfg.keyInjectAllowed, appLaunchAllowed: cfg.appLaunchAllowed !== false },
@@ -1973,17 +2040,45 @@ async function handleActionInner(args) {
 //   L2 foreground flash: activate/show
 //   L1 system input: useSystemInput:true, takeover:true, mouse down/up (requires policy=full + switches)
 // ---------------------------------------------------------------------------
-const L4_ACTIONS = new Set(['windows', 'monitors', 'status', 'snapshot', 'screenshot', 'liveframe', 'get', 'wait', 'preview', 'highlight', 'apps', 'handoff', 'sequence']);
+// 单一策略表：action -> 级别/门；未列出的动作默认 L3 后台。
+// readonly 放行规则由同一张表推导（见 readonlyAllowed），避免多处口径漂移。
+const ACTION_POLICY = {
+  windows: { level: 4, door: 'silent' },
+  monitors: { level: 4, door: 'silent' },
+  status: { level: 4, door: 'silent' },
+  snapshot: { level: 4, door: 'silent' },
+  screenshot: { level: 4, door: 'silent' },
+  liveframe: { level: 4, door: 'silent' },
+  get: { level: 4, door: 'silent' },
+  wait: { level: 4, door: 'silent' },
+  preview: { level: 4, door: 'silent' },
+  highlight: { level: 4, door: 'silent' },
+  apps: { level: 4, door: 'silent' },
+  handoff: { level: 4, door: 'silent' },
+  sequence: { level: 4, door: 'silent' },
+  clipboard: { level: 4, door: 'silent' },
+  activate: { level: 2, door: 'foreground-flash' },
+  show: { level: 2, door: 'foreground-flash' },
+};
+function readonlyAllowed(action, args) {
+  if (action === 'window') return String(args && args.op) === 'get';
+  if (action === 'clipboard') {
+    const op = String((args && args.op) || 'read').toLowerCase();
+    return op === 'read' || op === 'get';
+  }
+  const spec = ACTION_POLICY[action];
+  return !!(spec && spec.level === 4);
+}
 function classifyAction(action, args) {
   if (action === 'mouse') return { level: 1, door: 'takeover' };
   if (args && (args.useSystemInput === true || args.takeover === true)) return { level: 1, door: 'takeover' };
-  if (action === 'activate' || action === 'show') return { level: 2, door: 'foreground-flash' };
-  if (action === 'clipboard') {
-    const op = String((args && args.op) || 'read').toLowerCase();
-    return (op === 'read' || op === 'get') ? { level: 4, door: 'silent' } : { level: 4, door: 'silent' };
+  if (action === 'window') {
+    return String((args && args.op) || '').toLowerCase() === 'get'
+      ? { level: 4, door: 'silent' }
+      : { level: 3, door: 'background' };
   }
-  if (L4_ACTIONS.has(action)) return { level: 4, door: 'silent' };
-  if (action === 'window' && String((args && args.op) || '').toLowerCase() === 'get') return { level: 4, door: 'silent' };
+  const spec = ACTION_POLICY[action];
+  if (spec) return { level: spec.level, door: spec.door };
   return { level: 3, door: 'background' };
 }
 function auditArgs(args) {
@@ -2005,10 +2100,9 @@ async function handleAction(args) {
   const cfg = getConfig();
   const { level, door } = classifyAction(action, args);
   const started = Date.now();
-  const isClipRead = action === 'clipboard' && ['read', 'get'].includes(String((args && args.op) || 'read').toLowerCase());
   try {
     if (!action) throw fail('invalid_argument', '缺少 action');
-    if (cfg.policy === 'readonly' && !(L4_ACTIONS.has(action) || (action === 'window' && String(args && args.op) === 'get') || isClipRead)) {
+    if (cfg.policy === 'readonly' && !readonlyAllowed(action, args)) {
       throw fail('policy_denied', `policy=readonly refuses write action '${action}'`);
     }
     if (!['readonly', 'quiet', 'balanced', 'full'].includes(cfg.policy)) throw fail('policy_denied', `unknown policy '${cfg.policy}'`);
@@ -2049,7 +2143,8 @@ async function shutdown(reason) {
   log('[shutdown]', reason || '');
   try { stopFgGuard(); } catch {}
   try { if (activeBeat) { clearInterval(activeBeat); activeBeat = null; } activeRow = null; } catch {}
-  try { if (winenumPipe) winenumPipe.kill(); } catch {}
+  try { if (winenumPipe) winenumPipe.kill(); winenumPipe = null; } catch {}
+  try { if (nativePipe) { nativePipe.kill(); nativePipe = null; } } catch {}
   try { previews.stopAll(); } catch {}
   try { await cursor.close(); } catch {}
   try { await animator.close(); } catch {}
@@ -2060,9 +2155,12 @@ async function shutdown(reason) {
 }
 
 let chain = Promise.resolve();
+let queueDepth = 0;
 let liveframeQueued = false;
 function enqueue(fn) {
-  const next = chain.then(fn, fn);
+  queueDepth++;
+  const run = () => { queueDepth = Math.max(0, queueDepth - 1); return fn(); };
+  const next = chain.then(run, run);
   chain = next.catch(() => {});
   return next;
 }
@@ -2145,11 +2243,8 @@ function startServer() {
   }, 2000);
 }
 
-if (process.argv.includes('--daemon')) {
-  startServer();
-} else {
-  startServer();
-}
+// --daemon 参数保留兼容，两种启动方式行为一致（都直接监听）
+startServer();
 
 process.on('SIGINT', () => shutdown('sigint'));
 process.on('SIGTERM', () => shutdown('sigterm'));
