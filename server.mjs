@@ -478,12 +478,14 @@ class VirtualCursor {
     });
     proc.on('exit', (code, sig) => {
       if (this.proc === proc) this.proc = null;
+      this.baseHwnd = '';
       for (const p of this.pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false }); }
       this.pending.clear();
     });
     proc.on('error', (e) => {
       log('[cursor spawn error]', e.message || String(e));
       if (this.proc === proc) this.proc = null;
+      this.baseHwnd = '';
       for (const p of this.pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false }); }
       this.pending.clear();
     });
@@ -520,8 +522,14 @@ class VirtualCursor {
     let kind = String(g.kind || 'move').toLowerCase();
     if (kind.includes('drag')) kind = 'drag';
     else if (kind === 'click' || kind === 'dblclick' || kind === 'doubleclick') kind = 'click';
+    else if (kind.includes('scroll')) kind = 'scroll';
     else kind = 'move';
-    const fields = { op: 'point', x: sx, y: sy, gesture: kind };
+    const hw = Number(row && (row.hwnd || row.windowId));
+    const fields = {
+      op: 'point', x: sx, y: sy, gesture: kind,
+      rx: Number(pointer.x), ry: Number(pointer.y),
+      ...(Number.isFinite(hw) && hw > 0 ? { hwnd: hw } : {}),
+    };
     if (kind === 'click') {
       fields.count = Math.max(1, Math.min(9, Number(g.count) || 1));
       fields.holdMs = Math.max(0, Number(g.holdMs) || 0);
@@ -531,30 +539,39 @@ class VirtualCursor {
       else {
         fields.toX = Math.round(bx + tx);
         fields.toY = Math.round(by + ty);
+        fields.toRx = tx; fields.toRy = ty;
         fields.durationMs = Math.max(80, Math.min(10000, Number(g.durationMs) || 360));
       }
     }
     return this.request(fields, timeoutMs);
   }
 
-  // 瞬间落位（不做滑动动画）：窗口刚被接管时把指针放在窗口中心当基点。
-  place(row, x, y) {
+  // 瞬间落位（不做滑动动画）：窗口刚被接管时把指针放在窗口中心（按实时窗口矩形）。
+  place(row, x, y, center = false) {
     const b = row && row.bounds ? row.bounds : { x: 0, y: 0 };
     const sx = Math.round((Number(b.x) || 0) + x), sy = Math.round((Number(b.y) || 0) + y);
-    return this.request({ op: 'place', x: sx, y: sy }, 1500);
+    const hw = Number(row && (row.hwnd || row.windowId));
+    const fields = { op: 'place', x: sx, y: sy };
+    if (center) fields.center = true;
+    if (Number.isFinite(hw) && hw > 0) fields.hwnd = hw;
+    return this.request(fields, 1500);
   }
 
-  // 每个目标窗口一个基点：第一次接管某窗口时指针出现在窗口中心；
-  // 之后只有点击/拖拽才会移动它，不点击就原地不动。
+  // 每个目标窗口一个基点：第一次接管某窗口时指针立刻出现在窗口中心；
+  // 之后随窗口移动/缩放按相对位置跟随，当前目标每次动作补发 attach 保持绑定。
   ensureBase(row) {
     if (!row || !row.bounds) return Promise.resolve({ ok: false });
     const id = String(row.hwnd || row.windowId || '');
-    if (!id || this.baseHwnd === id) return Promise.resolve({ ok: true, kept: true });
+    const hw = Number(row.hwnd || row.windowId);
+    if (!id) return Promise.resolve({ ok: false });
+    if (this.baseHwnd === id) {
+      return Number.isFinite(hw) && hw > 0 ? this.request({ op: 'attach', hwnd: hw }, 1000) : Promise.resolve({ ok: true, kept: true });
+    }
     this.baseHwnd = id;
     const b = row.bounds;
     const cx = Math.max(1, Math.round((Number(b.width) || 0) / 2));
     const cy = Math.max(1, Math.round((Number(b.height) || 0) / 2));
-    return this.place(row, cx, cy);
+    return this.place(row, cx, cy, true);
   }
 
   hide() {
@@ -1201,7 +1218,7 @@ function fallbackPointer(method, args) {
     return null;
   }
   if (method === 'scroll') {
-    if (typeof args.x === 'number' && typeof args.y === 'number') return { x: args.x, y: args.y, gesture: { kind: 'move' } };
+    if (typeof args.x === 'number' && typeof args.y === 'number') return { x: args.x, y: args.y, gesture: { kind: 'scroll' } };
     return null;
   }
   return null;
@@ -1222,15 +1239,21 @@ async function windowCall(row, method, params, args = {}, pointerMethod = false)
     result = await helper.call(method, params, {
       prepare: !!pointerMethod,
       onPrepare: pointerMethod ? async (frame) => {
-        // 只有「点击 / 拖动」才移动指针到操作点；悬停、滚动、UIA 激活/赋值都不动指针。
-        if (method !== 'click' && method !== 'drag') return;
+        // 所有带位置的鼠标动作都驱动虚拟指针：点击/拖动/悬停移动/滚动；动作在移动动画完成后才执行。
+        if (method !== 'click' && method !== 'drag' && method !== 'mouseMove' && method !== 'scroll') return;
         let ptr = frame && frame.pointer ? frame.pointer : null;
         if (!ptr) ptr = fallback;
         if (!ptr || typeof ptr.x !== 'number' || typeof ptr.y !== 'number') return;
         if (!ptr.gesture || typeof ptr.gesture !== 'object') {
           ptr = Object.assign({}, ptr, method === 'click'
             ? { gesture: { kind: 'click', count: Number(args.clickCount) || 1, holdMs: Number(args.holdMs) || 0 } }
-            : { gesture: { kind: 'move' } });
+            : method === 'scroll'
+              ? { gesture: { kind: 'scroll' } }
+              : method === 'drag'
+                ? { gesture: { kind: 'drag', toX: Number(args.toX), toY: Number(args.toY), durationMs: Number(args.durationMs) || 360 } }
+                : { gesture: { kind: 'move' } });
+        } else if (method === 'scroll') {
+          ptr = Object.assign({}, ptr, { gesture: { kind: 'scroll' } });
         }
         await cursor.point(row, ptr, 6000);
       } : undefined,
@@ -1523,7 +1546,7 @@ async function handleActionInner(args) {
       const p = buildWindowActionParams(row, args);
       if (args.elementId) { if (!args.snapshotId) throw new Error('elementId 需要 snapshotId'); }
       else if (typeof args.x !== 'number' || typeof args.y !== 'number') throw new Error('hover 需要 x/y');
-      const res = await windowCall(row, 'mouseMove', p, args, false);
+      const res = await windowCall(row, 'mouseMove', p, args, true);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'drag': {
@@ -1539,7 +1562,7 @@ async function handleActionInner(args) {
       if (typeof args.x !== 'number' || typeof args.y !== 'number') throw new Error('scroll 需要 x/y');
       p.deltaLinesX = args.deltaLinesX || 0;
       p.deltaLinesY = args.deltaLinesY || 0;
-      const res = await windowCall(row, 'scroll', p, args, false);
+      const res = await windowCall(row, 'scroll', p, args, true);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'type':
@@ -1696,6 +1719,7 @@ async function handleActionInner(args) {
     }
     case 'get': {
       const row = await rowCache();
+      presentTarget(row);
       let query = args.elementName ? String(args.elementName) : '';
       if (!query && args.label !== undefined) {
         const sid = args.snapId || args.snapshotId;
@@ -1846,7 +1870,7 @@ async function handleActionInner(args) {
       if (target === 'max') { argv[1] = 'max'; }
       const res = await nativeCall(argv);
       if (!res.ok) throw fail(res.code || 'window_unavailable', res.error || 'window op failed');
-      if (op !== 'get' && op !== 'min') presentTarget(row);
+      if (op !== 'min') presentTarget(row);
       return Object.assign({ op }, res);
     }
     case 'mouse': {

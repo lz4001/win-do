@@ -1,6 +1,46 @@
 # Changelog
 
-## 未发布（累积中，发版时统一升 VERSION）
+## 1.2.0 - 2026-12-19
+
+### 虚拟指针视觉与交互大更新
+- 完成 Codex 指针逆向落地：官方 13 节点变换树、弹簧运动/朝向、按压比例、显隐淡入淡出与锚点修正。
+- 新增 0.53s 彗星式光圈拖尾：仅 `fog` 光圈进入历史队列，约 12ms 采样并沿轨迹插值，按年龄以 `scale=(1-u)^2.4` 收窄成尖尾、透明度淡出；箭头始终只画当前一份，预缓存 16 档缩放光圈并用单次 `DrawImage` 合成。
+- 帧率优化：1ms 系统定时器精度、活跃循环等待 8ms→4ms、单帧残影绘制上限 40 个、复用 `ImageAttributes`；60fps 屏幕录制验证顺滑。
+- 指针生命周期重做：接管窗口立即在窗口中心出现且限制在窗口内；`click`/`drag`/`hover`/`mouseMove`/`scroll` 全部驱动带拖尾/快门光圈反馈的移动动画，点击前先完成移动；后端等待时停留在最后位置；窗口移动/缩放按相对位置跟随；窗口关闭/最小化自动隐藏。
+- 同步更新 `SKILL.md` 与 `references/actions.md` 的虚拟指针/窗口接管说明。
+
+### 虚拟指针视觉层：按 Swift CursorVisual 反编译修正旋转枢轴 + 曲线移动补方向性形变/模糊拖尾
+- 重新逐行核对 `sub_14014DB10`（pose 写入 CursorVisual 13 节点）：
+  - artwork 支路实际为 G(scale p9) → H(rotation=p3) → I(rotation=p2)，两级旋转枢轴不同：H 绕 (58.60782,61.35552)、I 绕 (65.8,66.6)；此前 C# 把 tilt 和 baseRotation 都绕 (65.8,66.6) 旋转，已改为两级各自枢轴、正确嵌套顺序（外层 I=baseRotation，内层 H=tilt）。
+  - fog/fogBlur 两个精灵在 F 下各自绕 (54,55) 做 p9 缩放、位于 artwork 支路之外，不随 tilt/baseRotation 旋转；绘制层级自底向上 blurredFog→fog→artwork 支路（blurredArt→art）。
+- 对照 `sub_140281DE0`：官方曲线分支确实只写 baseRotation 与速度压扁 scaleY，不调用 `sub_140288170`（Scoot），因此长距离曲线移动没有沿运动轴的拉伸；为满足视觉拖尾，在曲线分支复用同一套 `CalcScoot` 形变（axis/tilt 走原有子弹簧、scaleX/pivot 直写、scaleY 取官方速度压扁与沿轴压扁的更小值），并把形变包络 `poseBlur` 引入模糊层权重（运动时模糊层最多 60% 交叉淡入，停后 180ms 衰减），使 blurArt/blurFog 参与运动拖尾。
+- 已重编译 `bin/virtual-cursor.exe` 并用 --capture 实录验证。
+
+### 虚拟指针：运动系统整套按 Swift helper 反编译逐项重写（路径/进度弹簧/姿态子弹簧/朝向；仍在核对）
+- 按 `codex-computer-use-swift.exe` 真实函数逐项搬完运动层，删除旧 Rust 版 60Hz 关键帧采样表与 `TiltAt` 近似：
+  - 状态机 `sub_1402813D0`：`distance<=196` 走直线（`motion=1, response=0.24, direction=归一化位移，<0.001 回退 (sin,cos)(clickAngle)`），否则曲线（`motion=0, 调用 sub_140286B70`）；坐标按官方内部 y-up 计算，落点再翻转回屏幕 y-down。
+  - 曲线生成 `sub_140286280`：20 条候选（2 条单段全/0.65 控制柄 + 3×3×2 条两段 side/flow 曲线），`startHandle=0.41960295031576633`、`endpointHandle=0.15`、`arcSize=0.2765523188064277`、`arcFlow=0.5783555327868779`、`clickAngle=-44°`、控制柄 clamp 48..640、侧向 50..520、流向 38..440 全部按立即数/公式复刻。
+  - 路径测量与选优 `sub_140285530 / sub_140286B70 / sub_140285A30 / sub_140285D50`：每段 24 次采样统计 length/angleEnergy/maxAngleChange/totalTurn/staysInBounds；屏幕虚拟边界内缩 `boundsMargin=20` 过滤（空则回退全候选）；score=`length+140*angleEnergy+180*maxAngleChange+18*totalTurn+320*excess+90*clamp((-0.08-dot(f,unit))/0.92)+45(hasArc)` 取最小（已修正：此前误写为取最大，导致选中最绕路径、速度顶满压扁）；response 按 length/energy/turn/excess 质量公式与 `springResponseScaler=0.9`（hasArc 分支额外 ×0.9）计算并 clamp 0.12..2.2。
+  - 直线步进 `sub_140282140 / sub_140288170 / sub_140288070`：progress 由弹簧驱动线性插值再投影回算；scoot 形变 e=`min(1,t/0.22)*pow(1-t,0.62)`，axis/scoot pivot、tilt=`clamp(0.75dx+0.62dy,-1,1)*76*e`、scaleX=`1+0.38e`、scaleY=`1-0.18e`；scaleX/pivot 直写，axis/scaleY/tilt 走子弹簧。
+  - 曲线步进 `sub_1402848A0 / sub_140281DE0 / sub_140287D50 / sub_140287C90`：三次 Bezier 采样点与切线；velocity=tangent×segmentCount×progressVelocity；最后 1% 用 `(1-clamp((p-0.99)/0.01))^3` 将切线混合回固定方向 f；baseRotation=`atan2(-ty,tx)*180/π+90-clickAngle`；scaleY 速度压扁=`1/(1+1.5*clamp(|(vx+vy)/2|/3000,0,1))`。
+  - VelocityVerlet 进度弹簧：dt=1/240，直线 response=0.24/ζ=0.84，曲线 response=path.response/ζ=0.9；结束判定 `progress>=0.995 && remainingDistance<=3.157`，末帧按 `sub_140282520` 对齐（直线全归零/1，曲线落点并计算末端切线 baseRot）。
+  - 四个姿态子弹簧 `sub_1400B7960` 配对：baseRotation 0.09/0.86、axis 0.07/0.82、scaleY 0.095/0.72、tilt 0.055/0.76；`dt=1/240` 积分。
+- `src/virtual-cursor.cs` 已编译通过并用协议实测：短移/长曲线/点击均正常返回 `{ok:true,ms}`（短移约 200ms、长曲线约 0.7s），无异常输出。
+
+### 虚拟指针：按 Swift helper 真代码 1:1 重写（CursorVisual 13 层 + 盒式模糊 + 方向性 scoot 拉伸）
+- 完成 `codex-computer-use-swift.exe` 逆向闭环：`CursorVisual` 13 个 IVisual 的 transform 树、12 参 pose 映射、`sub_140288170` 运动形变公式、`sub_140140190` fog 径向光晕、`sub_140140630` 盒式模糊、`sub_1400BFD20/BF710/BC5A0` 可见性淡入淡出均已逐条反汇编确认。
+- `src/virtual-cursor.cs` 删除自造的多帧 `TrailDot` 历史残影池、0.9s 淡出、自定高斯 σ 与固定 0.5 对称枢轴；改为官方模型：
+  - 图层：126×126 逻辑画布预生成 `artwork / blurredArtwork / fog / blurredFog` 四张；模糊层=半径 7 的可分离盒式模糊（Swift `sub_140140630`，画布外透明、除数 2r+1）；fog=`sub_140140190` 公式（center 64.5/65.5、innerRadius 21、σ12、#339cff×0.5）。
+  - 变换：`placement → displayScale → stretchRotation(axis) → stretchScale(scaleX,scaleY) → stretchCounterRotation(-axis) → composite → {fog/fogBlur; artworkScale→artworkTilt→artworkRotation→artwork/artworkBlur}`；stretch 枢轴 `pivotPx=58.5+18*clamp01(pivotX)`、`anchorY=67.5`，artwork 旋转绕 (65.8,66.6)。
+  - 运动形变：按 `sub_140288170` 闭式公式 `e=pow(1-t,0.62)*min(1,t/0.22)`；轴角按 `sub_140288070` 归一到 (-90,90]；`scaleX=1+0.38e`、`scaleY=1-0.18e`、`tilt=clamp(0.75dx+0.62dy,-1,1)*76*e`；`pivotX` 随运动方向在 1/0 与 0.5 间按 e 混合（右侧/向下运动枢轴移到尾端/根部，拉伸方向与移动相反，形成拉长拖尾）。
+  - 朝向：`baseRotation` 以官方 `scootBaseRotationResponse=0.09 / damping=0.86` 弹簧平滑追移动方向、停下回正；按压脉冲保留。
+  - 可见性：显示时按官方 0.44s 做 `compositeOpacity 0→1`、`blurOpacity 1→0` 的模糊层→锐利层交叉淡入。
+- 已用 `--capture` 实拍验证：出现渐显、水平/垂直移动均按移动轴拉长且拖尾朝运动反方向，箭头始终朝运动方向。
+
+### 虚拟指针：移动残影/残光（Swift helper 分层 + scoot 变形）
+- 调查确认桌面端实际走 Swift helper `codex-computer-use-swift.exe`（`WindowsCursorRenderer`/`CursorVisual`/`CursorRasterResources`/`CursorScootDeformation`）：除箭头与 fog 外还有独立 `blurredArtwork`/`blurredFog` 图层和 `blurOpacity`；移动时按 `scootAxis/scaleX/scaleY/blurRadius` 沿运动轴拉伸、垂直轴压扁产生方向性残影（Rust 版只有静态 fog+arrow，没有动态残影）。
+- `src/virtual-cursor.cs`：`EnsureSprites` 保留预模糊的 `sprCursorBlur`（高斯 σ2.2）与 `sprFogBlur`（σ3.2）；残影不再铺历史轨迹长拖尾，改为按 Swift `CursorMotionConfiguration` 默认值（0x140284660 构造）实现 `CursorScootDeformation`：`scootStretchXAmount=0.38`、`scootSquashYAmount=0.18`、`scootStretchPivotX=0.5`、`scootStretchResponse=0.095`、`scootStretchDampingFraction=0.72`，blur 图层只在当前位置围绕 0.5 枢轴沿运动轴拉伸 +38%、垂直轴压扁 -18%，由弹簧驱动；残影可见度在停下后按 `SCOOT_TRAIL_MS=900ms` 线性淡出并保持最后的运动轴向，箭头移动对向平滑时间 48→32ms、停下回正时间 150→45ms。
+- 箭头朝向修正：移动中不再用长曲线切线 TiltDeg（会上下左右乱指），改为按本次移动总体方向对齐：静止 tip 朝左上 225°，旋转量 = 方向角 +135°（右→指右、左→指左、下→指下、上→指上），停下平滑回正；拖尾方向由实际路径自然落在身后（与运动方向相反）。
 
 ### 虚拟指针：Codex fog 残光完全复刻（修正为模糊圆盘）
 - 彻底反汇编 `codex-computer-use.exe` 0x140054000–0x140054d59 的 Direct2D 绘制管线：fog 并非箭头剪影模糊，而是先在 126×126（逻辑px，96dpi；盒原点在 59,59）透明位图上用 `#339cff`、alpha 0.5 的纯色画刷 `FillEllipse` 填充一个圆（圆心=盒原点+(6,7)，半径=28），再喂给 `CLSID_D2D1GaussianBlur`（`SetInput(0, fogBitmap)`，`STANDARD_DEVIATION=16`，默认 SOFT 边界），把 `GetOutput()` 以 LINEAR/SOURCE_OVER `DrawImage` 到光标表面，最后在同一表面 FillGeometry/DrawGeometry 画箭头（fill 0.03/0.03/0.03、stroke 白 α0.8 宽 2px）。

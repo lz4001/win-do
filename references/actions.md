@@ -9,7 +9,7 @@
 | `snapshot` | `hwnd maxElements? maxDepth? interactableOnly? find? root? depth? sinceSnapId?` | 窗口 UIA 树；返回 `snapId`/`snapshotId`/`tree`/`elements[{label,elementId,controlType,name,automationId}]`/`count`；`sinceSnapId` 返回 diff；`find` 正则过滤；`root` 子树；`interactableOnly:true` 只留带 patterns 节点 |
 | `screenshot` | `hwnd` 或 `fullScreen:true`；`region? [x,y,w,h] maxWidth? maxEdge?` | 存 `%LOCALAPPDATA%\win-do\shots\`；返回 `shotId/path/width/height/imageSize/scale/screenRect/bounds/regionApplied`；`scale`≈图像像素÷窗口物理像素；`space:"image"`+`shotId` 自动换算 |
 | `click` | `hwnd elementId+snapshotId` 或 `hwnd x+y`；`space? "image"/"screen"` `shotId?` `label?` `clickCount? mouseButton? modifiers? holdMs?` | 后台点击；默认 x/y 为窗口物理像素；`space:"image"` 配 `shotId` 按 scale/裁剪换算；`space:"screen"` 用屏幕绝对坐标 |
-| `hover` / `mouseMove` | `hwnd x+y` 或 `elementId+snapshotId` | 后台移动（不移动虚拟指针，指针只在点击/拖拽时移动） |
+| `hover` / `mouseMove` | `hwnd x+y` 或 `elementId+snapshotId` | 后台移动（会把虚拟指针带动画移过去，不改真实鼠标） |
 | `drag` | `hwnd fromX/fromY/toX/toY`（或 `relative`） | 后台拖拽并播拖拽动画 |
 | `scroll` | `hwnd x+y deltaLinesX? deltaLinesY?` | 滚动（系统输入，会短闪目标窗口前台） |
 | `type` / `typeText` | `hwnd text` | 文本输入（系统输入，短闪后还原） |
@@ -46,8 +46,9 @@
 
 - **接管即亮**：任何会接触目标窗口的动作（`click`/`drag`/`hover`/`scroll`/`invoke`/`setValue`/`pageText`/`focus`/`screenshot`/`snapshot` 等走窗口的调用，以及 `show`/`activate`/`window`/`highlight`/`preview`）都会进入「接管态」：立刻给目标窗口亮钴蓝高光边框并弹出预览窗（隔离桌面模式下由 `preview-host --mode sandbox` 的预览窗画蓝色高亮边框，因为隔离桌面里的动画器用户看不见）。`liveframe` 返回 `active:true/false` 告诉预览宿主当前是否处于接管态。`highlight {"off":true}` / `preview {"off":true}` / 用户手动关闭正在接管的预览窗 / 桥空闲退出 时释放接管态（清高光、关预览、隐藏指针）。
 - **心跳续亮**：接管态期间桥每 8 秒对当前目标重发一次高光/预览心跳，不会因为模型思考间隔把高光淡掉；空闲自动清理在接管态下不生效（只有非接管态才按软空闲兜底）。
-- **指针基点**：窗口刚被接管（或切换到新窗口目标）时，虚拟指针立即出现在该窗口**中心**作为基点（`place`，无滑动动画），之后原地不动。
-- **只在点击时移动**：只有 `click`/`drag` 才带坐标移动指针——沿弧线滑到点击/拖拽起点，落点与真实点击位置一致；`hover`/`mouseMove`/`scroll`/`invoke`/`setValue` 等非点击动作不会把指针拉走。元素级 `click elementId` 尽量按元素中心移动指针，取不到坐标时不动。
+- **指针立即出现**：窗口刚被接管（或切换到新窗口目标）时，虚拟指针**立刻可见**地出现在该窗口**中心**作为基点（`place`，无滑动动画），并限制在窗口可视范围内；后端运算/模型等待期间一直停在最后位置，不会消失。
+- **所有鼠标操作都有动画**：`click`/`drag`/`hover`/`mouseMove`/`scroll` 都会驱动虚拟指针沿轨迹滑到目标点并播放对应效果（移动有 0.53s 彗星光圈拖尾，点击有落点光圈，滚动有光圈反馈）；点击/拖动/滚动在移动动画完成后才执行真实操作，两个点击点之间自动连线移动。元素级 `click elementId` 尽量按元素中心移动；`invoke`/`setValue`/`typeText` 等无坐标动作保持指针位置不动。
+- **窗口跟随与关闭清理**：指针在目标窗口内按相对位置绑定——窗口移动或缩放时按原相对位置映射并继续限制在窗口范围内（顶部不会跳到最底部）；目标窗口关闭或最小化时指针自动隐藏，新窗口接管时重新在中心出现。
 - **Codex 同款光标**：从 `codex-computer-use.exe` 逆向出的原生绘制逻辑复刻——Direct2D 矢量 13 点多边形（归一化坐标，18 逻辑px 盒，画布 126），填充 RGB(0.03,0.03,0.03) 不透明、描边白色 alpha 0.8、线宽 2/18 盒；4× 超采样光栅化，按 Codex 原始 18px 1:1 尺寸显示，热点对准设计盒原点（画布 58.5,58.5）。fog 光晕＝剪影高斯模糊 #339cff、alpha 0.5、σ16 逻辑px（逆向常量）；不再画自定义拖尾/波纹。`--capture` 允许被截图（调试用），默认 `WDA_EXCLUDEFROMCAPTURE`。
 
 ## 前台归还（foreground return）
