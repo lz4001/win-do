@@ -24,7 +24,7 @@ $cli = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\
 - **不抢真实鼠标和前台**：点击走后台消息、`scroll` 走后台 `bgscroll`（任何时候都不闪前台）；需要独立桌面用隔离桌面模式。
 - **标签纪律**：最多留 1 个自己开的标签作为用户入口，其余自己开的全关（`pressKey` Ctrl+W）；用户原有标签不动。
 - **读网页**：`pageText` 看 `truncated` 与页脚，页面短就翻到底；信息流懒加载至少滚 1–3 屏；只读了一部分必须说明。
-- **收尾纪律**：先关自己开的标签/窗口、清临时文件；**最后** `& $cli --stop`，之后不再调 `wscall`，只用 PowerShell 复查 47823 无 LISTENING、无本技能路径下 `node`/`dsh-cua-windows`/`dsh-cua-animator`/`virtual-cursor`/`winnative`/`winenum`/`preview-host` 残留（按可执行文件路径判断，别误伤用户自己的 DSH 同名进程）。
+- **收尾纪律**：先关自己开的标签/窗口、清临时文件——**每次操作中为识别/观察产生的临时截图文件（`screenshot` 落盘、CDP 截图、探针/截图脚本生成的 png 等）用完即删**，操作完成（或该截图已识别完毕）后立即 `Remove-Item`，不留在 `%TEMP%` 或技能目录；**最后** `& $cli --stop`，之后不再调 `wscall`，只用 PowerShell 复查 47823 无 LISTENING、无本技能路径下 `node`/`dsh-cua-windows`/`dsh-cua-animator`/`virtual-cursor`/`winnative`/`winenum`/`preview-host` 残留（按可执行文件路径判断，别误伤用户自己的 DSH 同名进程）。
 
 ## 触发范围（严格，优先级最高）
 - **只在用户明确要求对本机界面动手时使用**：如“操作我的电脑帮我做…”“用我电脑查…”“用浏览器打开/查…”“使用浏览器做…”“帮我打开/点击/输入/截图/操控某个本机窗口、软件或桌面”。

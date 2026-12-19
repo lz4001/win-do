@@ -48,7 +48,7 @@ export default async function(ctx) {
 | `clickSel(selector)` | CSS 选择器点击 |
 | `clickText(text, selector='button,a,span,div')` | 精确匹配可见/存在文本后点击；找不到返回 false |
 | `type(selector, text, enter=false)` | 聚焦输入框、替换值并用 `Input.insertText` 输入；可选回车 |
-| `screenshot(path)` | 仅最终确认/异常兜底时用；不要每步调用、不要每次读图 |
+| `screenshot(path)` | 仅最终确认/异常兜底时用；不要每步调用、不要每次读图；落盘的临时截图在识别/确认完成后立即删除 |
 | `close()` | 仅临时页用；**常驻任务页不要调用 `close()`** |
 
 `ctx.browser` 还有 `taskPage(key)`（常驻任务页，跨运行复用）、`listPages()`、`findPage(urlPart)`、`newPage(url)`（同窗口新标签，临时页由 `closeCreated()` 清理）、`newWindow(url)`（仅多窗口测试，任务页不要用）；`ctx.args` 接收 `--arg key value`；`ctx.sleep(ms)`。
