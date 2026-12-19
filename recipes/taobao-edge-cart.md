@@ -14,7 +14,7 @@ node "$root\bin\browser-run.mjs" "$root\workflows\taobao-cart.mjs" --launch --po
 
 - 先 `mode=search` 只选品核对；要真正加购改成 `--arg mode add`；加 `--arg dry 1` 可干跑详情选规格/价格复核但不点加购。
 - 关键词含空格要整体加引号：`--arg keyword '水晶摆件 桌面'`。
-- **调试 Edge 默认常驻复用，不要加 `--close-browser`**（否则每次任务结束窗口关闭，看起来像浏览器闪退）。淘宝工作流共用同一个窗口里的常驻任务标签页（`browser.taskPage('taobao')`），不按任务/商品反复开页关页；只有 `--stop-browser` 时才随调试 Edge 一起关闭。
+- **调试 Edge 默认常驻复用，不要加 `--close-browser`**（否则每次任务结束窗口关闭，看起来像浏览器闪退）。`--launch` 固定用桌面「逆向网页-Edge调试模式」快捷方式的真实 profile `D:\edge-debug`（登录态、书签都在；`WIN_DO_EDGE_PROFILE` 可覆盖），不要用 `%TEMP%\edge-debug-profile`；任务结束也不要擅自 `--stop-browser` 关掉用户正在用的调试窗口。淘宝工作流共用同一个窗口里的常驻任务标签页（`browser.taskPage('taobao')`），不按任务/商品反复开页关页。
 - 输出 `{ok, result:{candidates/results, elapsedMs, timing}}`；`stopped` 非空表示安全停机原因。
 
 ## 安全与稳定策略

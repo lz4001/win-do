@@ -98,7 +98,11 @@ async function ensureBrowser() {
   ].filter(Boolean);
   const exe = candidates.find((p) => existsSync(p));
   if (!exe) throw new Error('msedge.exe not found');
-  const profile = process.env.WIN_DO_EDGE_PROFILE || path.join(os.tmpdir(), 'edge-debug-profile');
+  // Prefer the user's real debug profile (desktop shortcut "逆向网页-Edge调试模式": D:\edge-debug);
+  // fall back to the legacy temp profile only when the real one is missing.
+  const profile = process.env.WIN_DO_EDGE_PROFILE
+    || ['D:\\edge-debug', path.join(os.tmpdir(), 'edge-debug-profile')].find((p) => existsSync(path.join(p, 'Default')))
+    || path.join(os.tmpdir(), 'edge-debug-profile');
   const args = [
     `--remote-debugging-port=${opt.port}`,
     `--user-data-dir=${profile}`,

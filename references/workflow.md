@@ -12,7 +12,7 @@ node "$root\bin\browser-run.mjs" "$root\workflows\taobao-cart.mjs" --launch --po
   --arg keyword 打印机 --arg min 500 --arg max 1000 --arg count 5 --arg mode search
 ```
 
-- `--launch`：9222 端口没有调试 Edge 时，自动用固定 profile `%TEMP%\edge-debug-profile` 启动并**常驻复用**；后续任务直接复用同一个调试 Edge 窗口，不反复开关导致“浏览器闪退”。启动时记录用户原前台窗口并在就绪后恢复焦点。收尾时显式运行 `node browser-run.mjs --stop-browser --port 9222` 关闭；或单次任务加 `--close-browser`。
+- `--launch`：9222 端口没有调试 Edge 时，自动用用户真实调试 profile `D:\edge-debug`（桌面「逆向网页-Edge调试模式」快捷方式；`WIN_DO_EDGE_PROFILE` 可覆盖；该目录不存在才退回 `%TEMP%\edge-debug-profile`）启动并**常驻复用**，不抢前台；后续任务直接复用同一个调试 Edge 窗口，不反复开关导致“浏览器闪退”。启动时记录用户原前台窗口并在就绪后恢复焦点。任务结束只停脚本/高光、**不要擅自关掉用户正在用的调试 Edge 窗口**（用户要求关闭时才运行 `node browser-run.mjs --stop-browser --port 9222`）。
 - **常驻任务标签页**：任务用 `await browser.taskPage('taobao')` 复用同一个窗口里的任务标签页（id 存在 `%LOCALAPPDATA%\win-do\task-tabs.json`）；**不要任务结束 `page.close()`**，不要每次 `newPage()` 新开页；只有 `taskPage` 找不到旧标签时才创建一次，必要时的新标签通过 `Target.createTarget({newWindow:false})` 开在当前 Edge 窗口内，不另开窗口。
 - **焦点高光**：高光绑定 Edge 顶层窗口而不是标签页。任务页 attach 时解析所在 hwnd，只有 hwnd 变化才调用 `wscall.exe {"action":"highlight","hwnd":...}` 切换边框/预览；同一窗口内复用或切换标签不重复调用，不会引起预览闪烁。任务期间每 6s 心跳保持高光/预览（超过桥 20s 空闲也不会灭）；任务结束/异常清除本次高光并停掉自己拉起的桥；调试 Edge 常驻但高光只在操作期间亮。需要安静运行可加 `--no-highlight`。
 - 端口已有调试 Edge 时直接连接，不新开 profile；`newPage()` 创建的临时页由 `closeCreated()` 收尾，`taskPage()` 的常驻任务页不在 `closeCreated()` 中、不随单次任务关闭。

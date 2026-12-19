@@ -9,6 +9,7 @@
 - `openUrl` 支持免 hwnd 选择器（`app`/`title`/`kind`，与 `windows` 共用同一套过滤规则）：多个匹配取 前台→可见→首个；无匹配返回 `window_unavailable` + 可见窗口列表；返回新增 `title`。
 - 窗口过滤逻辑抽到 `lib/pure.mjs` 的 `filterWindowRows`，`windows` 与 `openUrl` 共用；`tests/unit.mjs` 增补用例，`tests/smoke.ps1` 增 `--warm` 帮助检查。
 - 未改 `VERSION`（仍为 1.3.0），未打新 tag。
+- 修复：`browser-run.mjs --launch` 的调试 profile 改为优先用用户真实调试 profile `D:\edge-debug`（桌面「逆向网页-Edge调试模式」快捷方式，`WIN_DO_EDGE_PROFILE` 可覆盖），目录不存在才退回 `%TEMP%\edge-debug-profile`；同步修正 SKILL/workflow/配方的 profile 说明，并明确不要擅自 `--stop-browser` 关掉用户正在用的调试窗口。
 
 ## 1.3.0 - 2026-12-19
 

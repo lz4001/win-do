@@ -11,7 +11,7 @@ $root = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace
 node "$root\bin\browser-run.mjs" "$root\workflows\taobao-cart-delete.mjs" --launch --port 9222 --arg count 10
 ```
 
-- 复用固定调试 profile `%TEMP%\edge-debug-profile`（已有淘宝登录态）；调试 Edge 任务间常驻复用，真正收尾时用 `node "$root\bin\browser-run.mjs" --stop-browser --port 9222` 关闭。
+- 复用用户真实调试 profile `D:\edge-debug`（桌面「逆向网页-Edge调试模式」快捷方式，登录态/书签都在；`WIN_DO_EDGE_PROFILE` 可覆盖）；调试 Edge 任务间常驻复用，不要擅自 `--stop-browser` 关掉用户正在用的调试窗口。
 - 与加购工作流共用同一个常驻任务标签页（`browser.taskPage('taobao')`），不按任务/商品反复开页关页；任务结束不 `page.close()`，避免页面开关和高光重复刷新。
 - `--arg count N` 控制删除当前列表前 N 项；脚本每轮重新读取当前第一项，所以删完一项后面自动补位。
 - 返回 `{deletedCount, deleted[], remainingRendered, cartBadge, nextFirst, elapsedMs}`。

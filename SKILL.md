@@ -37,7 +37,7 @@ $cli = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\
 - 普通 Edge 窗口操作：`openUrl {app:"msedge",kind:"browser",url}` 直达；或 `windows {app:"msedge",kind:"browser"}` 取 hwnd → `openUrl {hwnd,url}` → `pageText`/`scroll`/`screenshot`。禁止 `Start-Process msedge <url>` 开网页；没有 Edge 窗口时 `launch {"selector":"<msedge.exe 绝对路径>"}` 再取 hwnd。
 - `openUrl` 选择器（`app`/`title`/`kind`）：多个匹配时取前台→可见→首个；一个都没匹配到返回 `window_unavailable` + 可见窗口列表，改用 hwnd 重试。`newTab:false` 强制在当前标签打开（同一标签内换搜索词/跳转时用，配合“最多留 1 个标签”）。
 - **先确认真浏览器窗口**：`windows` 返回 `kind`（`browser`/`pwa`/`webview`/`app`），Edge/Chrome 的 PWA（装在任务栏的 DeepSeek、飞书、Notion 等）与 WebView2 窗口放进 `skipped[]` 不计入结果；`count:0` + `hint` 时去 `launch`，**不要**操作 `skipped` 里的窗口。
-- **淘宝/天猫专用流程**只用调试 Edge + 本地 CDP：`bin/browser-run.mjs --launch --port 9222`（固定 profile `%TEMP%\edge-debug-profile`，常驻复用；仅任务收尾才 `--stop-browser`/`--close-browser`）。细节见 `references/workflow.md`。
+- **淘宝/天猫专用流程**只用调试 Edge + 本地 CDP：`bin/browser-run.mjs --launch --port 9222`（profile 固定用桌面「逆向网页-Edge调试模式」快捷方式的 `D:\edge-debug`，不要用别的 profile；可用环境变量 `WIN_DO_EDGE_PROFILE` 覆盖；已开着 9222 就直接复用，常驻不关；不要擅自 `--stop-browser`/`--close-browser` 关掉用户正在用的调试窗口）。细节见 `references/workflow.md`。
 - **配方索引（按需读正文，未命中不读文件）**：`taobao-edge-cart`（`recipes/taobao-edge-cart.md`）、`taobao-cart-delete`（`recipes/taobao-cart-delete.md`）；`recipes.py` 默认读 `WIN_DO_RECIPES` 或技能目录 `recipes/`。
 
 ## 核心流程
