@@ -43,6 +43,7 @@ $cli = "$skills\win-do\bin\wscall.exe"
 
 ## 浏览器与淘宝配方
 - 普通明确指定本机 Edge 的窗口操作：`windows {app:"msedge"}` 取 hwnd → `openUrl {hwnd,url}` → `snapshot`/`screenshot`/`click`。禁止用 `Start-Process msedge <url>` 开网页；没有 Edge 窗口时 `launch {"selector":"<msedge.exe 绝对路径>"}` 再取 hwnd。
+- **打开本机 Edge 一律用正常模式，不用调试模式**：严禁为普通任务加 `--remote-debugging-port` 或用 `browser-run.mjs --launch`（CDP 调试 profile `%TEMP%\edge-debug-profile`）打开网页/操作 Edge；调试 Edge + 本地 CDP **仅限**下方淘宝/天猫专用流程，任务收尾只关闭自己开的窗口、不清 profile。
 - **必须先确认拿到的是真浏览器窗口**：`windows {app:"msedge"}` 现在返回 `kind`（`browser`/`pwa`/`webview`/`app`），并把 Edge/Chrome **应用模式网页应用（PWA，如装在任务栏的 DeepSeek、飞书、Notion）** 与 WebView2 组件窗口放进 `skipped[]` 不计入结果；返回 `count:0` + `hint` 时说明本机没有浏览器窗口，去 `launch` 新建，**不要**去操作 `skipped` 里的窗口。取窗口时优先 `windows {app:"msedge",kind:"browser"}`。
 - **淘宝/天猫专用流程**只用调试 Edge + 本地 CDP：`bin/browser-run.mjs --launch --port 9222`（固定 profile `%TEMP%\edge-debug-profile`，常驻复用；仅任务收尾才 `--stop-browser`/`--close-browser`）。流程细节见 `references/workflow.md`，配方在技能目录 `recipes/`。
 - **配方索引（按需读正文，未命中不读文件）**：
