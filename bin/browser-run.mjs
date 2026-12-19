@@ -114,9 +114,27 @@ async function ensureBrowser() {
     'about:blank',
   ];
   fgBeforeLaunch = getForegroundHwnd();
+  // 默认 9222 调试实例优先按用户桌面快捷方式「逆向网页-Edge调试模式」里的真实命令行启动
+  // （快捷方式写的是 --remote-debugging-port=9222 --user-data-dir="D:\edge-debug"），
+  // 和用户平时手动点开的那一个完全一致（保存的登录信息、书签、扩展都在）。
+  let launchExe = exe, launchArgs = args;
+  const shortcut = path.join(process.env.USERPROFILE || '', 'Desktop', '逆向网页-Edge调试模式.lnk');
+  if (opt.port === 9222 && existsSync(shortcut)) {
+    try {
+      const ps = `$s=(New-Object -ComObject WScript.Shell).CreateShortcut('${shortcut.replace(/'/g, "''")}'); Write-Output ($s.TargetPath + '||' + $s.Arguments)`;
+      const out = String(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', windowsHide: true, timeout: 6000 }) || '').trim();
+      const cut = out.indexOf('||');
+      const t = cut >= 0 ? out.slice(0, cut).trim() : '';
+      const a = cut >= 0 ? out.slice(cut + 2).trim() : '';
+      if (t && existsSync(t) && a) {
+        launchExe = t;
+        launchArgs = (a.match(/"[^"]*"|\S+/g) || []).map((s) => s.replace(/^"|"$/g, ''));
+      }
+    } catch {}
+  }
   // Persistent debug Edge: keep the process alive after this runner exits so the next
   // task reuses the same window instead of flashing open/closed repeatedly.
-  launchedChild = spawn(exe, args, { stdio: 'ignore', windowsHide: false, detached: true });
+  launchedChild = spawn(launchExe, launchArgs, { stdio: 'ignore', windowsHide: false, detached: true });
   try { launchedChild.unref(); } catch {}
   if (!(await waitPort(18000))) throw new Error('Edge launched but CDP port did not open');
   // Do not let the newly launched automation window steal the user's keyboard focus.

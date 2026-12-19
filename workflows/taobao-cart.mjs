@@ -22,6 +22,10 @@ export default async function(ctx) {
   const num = (s) => Number(String(s).replace(/,/g, ''));
   const pause = (lo = 500, hi = 900) => sleep(lo + Math.floor(Math.random() * Math.max(1, hi - lo)));
   const cleanTitle = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  // Recommendation streams on detail pages are unrelated ads/feeds; only accept harvested
+  // items whose title still contains the keyword's core noun (last 2 chars, e.g. 手套/摆件).
+  const core = keyword.replace(/\s+/g, '').slice(-2) || keyword;
+  const relevant = (title) => String(title || '').includes(core);
 
   // Reuse the single persistent Taobao task tab in the logged-in debug Edge window.
   // It is NOT closed per run: no open/close churn, no highlight reset, login state stays in the same tab.
@@ -124,7 +128,7 @@ export default async function(ctx) {
       });
       for (const it of items) {
         const pv = num(it.price);
-        if (pv >= min && pv <= max && !found.has(it.id)) found.set(it.id, it);
+        if (pv >= min && pv <= max && relevant(it.title) && !found.has(it.id)) found.set(it.id, it);
       }
     };
     await collect();
@@ -157,34 +161,46 @@ export default async function(ctx) {
     let recs = [];
     if (harvest) recs = await harvestRecommendations();
 
-    const sku = await page.eval(() => {
-      const enabled = (x) => (x.innerText || '').trim() && !/disabled/i.test(String(x.className || '')) && !/disabled/i.test(String((x.parentElement && x.parentElement.className) || ''));
-      const opts = Array.from(document.querySelectorAll('[class*="valueItem--"]')).filter(enabled);
-      if (!opts.length) return '';
-      // Clothing can have two SKU dimensions (colour + size): pick one enabled option per
-      // dimension instead of only the first valueItem (which leaves "请选择尺码" unselected).
-      const groups = [];
-      const seen = new Set();
-      for (const e of opts) {
-        let group = e.parentElement || e;
-        let p = e.parentElement;
-        for (let d = 0; d < 4 && p && p.parentElement; d++, p = p.parentElement) {
-          const hasOpts = !!(p.querySelector && p.querySelector('[class*="valueItem--"]'));
-          const siblingGroups = Array.from(p.parentElement.children).some((ch) => ch !== p && ch.querySelector && ch.querySelector('[class*="valueItem--"]'));
-          if (hasOpts && siblingGroups) { group = p; break; }
-        }
-        if (!seen.has(group)) { seen.add(group); groups.push(group); }
-      }
-      const clicked = [];
-      for (const g of groups) {
-        const pick = Array.from(g.querySelectorAll('[class*="valueItem--"]')).find(enabled);
-        if (pick) {
-          pick.click();
-          clicked.push((pick.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 24));
+    // SKU selection: Tmall/Taobao option groups live in [class*="skuValueWrap--"]. Each group
+    // with no isSelected option gets one REAL mouse click on its first enabled option
+    // (JS .click() often doesn't commit on Tmall's SKU panel).
+    const skuGroupCount = await page.eval(() => {
+      const enabled = (x) => (x.innerText || '').trim() && !/isDisabled|disabled/i.test(String(x.className || '')) && !/isDisabled|disabled/i.test(String((x.parentElement && x.parentElement.className) || ''));
+      let gs = Array.from(document.querySelectorAll('[class*="skuValueWrap--"]')).filter((g) => g.querySelector('[class*="valueItem--"]'));
+      if (!gs.length) {
+        const opts = Array.from(document.querySelectorAll('[class*="valueItem--"]')).filter(enabled);
+        const seen = new Set(); gs = [];
+        for (const e of opts) {
+          let group = e.parentElement || e;
+          let p = e.parentElement;
+          for (let d = 0; d < 4 && p && p.parentElement; d++, p = p.parentElement) {
+            const hasOpts = !!(p.querySelector && p.querySelector('[class*="valueItem--"]'));
+            const siblingGroups = Array.from(p.parentElement.children).some((ch) => ch !== p && ch.querySelector && ch.querySelector('[class*="valueItem--"]'));
+            if (hasOpts && siblingGroups) { group = p; break; }
+          }
+          if (!seen.has(group)) { seen.add(group); gs.push(group); }
         }
       }
-      return clicked.filter(Boolean).join(' + ');
+      window.__wdSkuGroups = gs;
+      return gs.length;
     });
+    const clickedSku = [];
+    for (let gi = 0; gi < skuGroupCount; gi++) {
+      const st = await page.eval((idx) => {
+        const g = (window.__wdSkuGroups || [])[idx];
+        if (!g) return { pick: false };
+        const enabled = (x) => (x.innerText || '').trim() && !/isDisabled|disabled/i.test(String(x.className || '')) && !/isDisabled|disabled/i.test(String((x.parentElement && x.parentElement.className) || ''));
+        const all = Array.from(g.querySelectorAll('[class*="valueItem--"]'));
+        const opts = all.filter(enabled);
+        if (!opts.length || opts.some((o) => /isSelected/i.test(String(o.className || '')))) return { pick: false };
+        return { pick: true, at: all.indexOf(opts[0]), label: (opts[0].innerText || '').trim().replace(/\s+/g, ' ').slice(0, 24) };
+      }, gi);
+      if (!st.pick) continue;
+      const okSku = await page.click(`(window.__wdSkuGroups || [])[${gi}].querySelectorAll('[class*="valueItem--"]')[${st.at}]`);
+      if (okSku) clickedSku.push(st.label);
+      await pause(500, 800);
+    }
+    const sku = clickedSku.filter(Boolean).join(' + ');
     if (sku) await pause(650, 1000);
 
     // Verify the price AFTER selecting a SKU (lowest starting price != actual selected SKU price).
@@ -217,7 +233,7 @@ export default async function(ctx) {
   const searchReady = await page.waitFor(() => {
     const n = document.querySelectorAll('a[href*="item.taobao.com/item.htm"],a[href*="detail.tmall.com/item.htm"]').length;
     return n >= 4 || /安全验证|滑块|验证码|人机验证|访问过于频繁/.test(document.body.innerText || '');
-  }, 8000);
+  }, 18000);
   const searchBlocked = await checkBlocked();
   if (searchBlocked) {
     return { mode, keyword, range: [min, max], stopped: true, reason: searchBlocked, added: 0, results: [], elapsedMs: Date.now() - t0 };
@@ -245,6 +261,7 @@ export default async function(ctx) {
     if (!recs || !recs.length) return 0;
     let n = 0;
     for (const r of recs) {
+      if (!relevant(r.title)) continue;
       if (!candidates.some(c => c.id === r.id)) { candidates.push(r); n++; }
     }
     return n;
@@ -270,7 +287,7 @@ export default async function(ctx) {
   let added = 0;
   for (let i = 0; i < candidates.length && added < count && !stopped; i++) {
     const c = candidates[i];
-    const needHarvest = !harvested && candidates.length < count * 2;
+    const needHarvest = !harvested && candidates.length < count;
     const r = await addOne(c, needHarvest);
     if (needHarvest) {
       harvested = true;
