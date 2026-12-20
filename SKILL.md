@@ -33,6 +33,7 @@ $cli = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\
 - **终极兜底（用户明确授权真键鼠）**：只有当用户明确说“用我的键盘操作”“接管我的键鼠”“直接用真键鼠”等类似的话时，才视为授权真实接管电脑：本任务改用 L1 系统输入/系统鼠标（`useSystemInput:true`/`takeover:true`、`mouse down/up`、`typeText`/`pressKey`），不再受“后台优先”限制；这是最后兜底，用户没明确说时默认不走。若当前 `policy.json` 仍是 `balanced` 被门禁拒绝，向用户说明需放开 `policy=full` + `takeoverAllowed`（及 `mouseInjectAllowed`/`keyInjectAllowed`）并确认后再试，不要绕过策略门。
 - **“前台操作”≠真接管**：用户只说“在前台操作/把窗口放前面操作”时，仅把目标窗口 `show`/`activate` 到前台，仍用后台消息 + 虚拟指针点击/滚动/读页面，不设 `takeover`/`useSystemInput`，不碰真实键鼠。
 - **焦点一致（含真实接管）**：焦点在哪个窗口，高光就必须覆盖哪个窗口、预览窗就展示同一窗口；焦点或目标切换时高光/预览同步迁移，失焦/动作结束按规则清理，不能高光或预览停留在旧窗口。
+- **隔离/虚拟桌面**：用户说“自己去开个桌面”“你用虚拟桌面去做”“开隔离桌面”“后台跑别占我屏幕”“别动我当前桌面”等，直接走隔离桌面模式（`sandboxd.exe bridge 47824` 起 `WinSta0\WinDoSandbox` 桌面 + 实时预览窗，在 47824 端口操作，收尾必做 `finish ok|incomplete`）；完整步骤见 `references/actions.md`「隔离桌面模式」。隔离桌面里只用后台消息/虚拟指针/窗口级截图，不用真实键鼠接管，不闪用户前台。
 
 ## 浏览器要点
 - 普通 Edge 窗口操作：`openUrl {app:"msedge",kind:"browser",url}` 直达；或 `windows {app:"msedge",kind:"browser"}` 取 hwnd → `openUrl {hwnd,url}` → `pageText`/`scroll`/`screenshot`。禁止 `Start-Process msedge <url>` 开网页；没有 Edge 窗口时 `launch {"selector":"<msedge.exe 绝对路径>"}` 再取 hwnd。

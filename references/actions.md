@@ -84,7 +84,7 @@
 
 ## 隔离桌面模式（Win Do Sandbox）
 
-用户要求“开隔离桌面 / 后台跑别占我屏幕 / 别动我当前桌面”时使用；豆包“云电脑”属于客户端产品能力，本技能不能代为开通，仅能提示用户切换。
+用户要求“开隔离桌面 / 用虚拟桌面去做 / 自己去开个桌面 / 后台跑别占我屏幕 / 别动我当前桌面”时使用；豆包“云电脑”属于客户端产品能力，本技能不能代为开通，仅能提示用户切换。
 
 ```powershell
 $skills = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\.user_skills"
