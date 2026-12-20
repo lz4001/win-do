@@ -1,6 +1,6 @@
 ---
 name: win-do
-description: 用户说“用我电脑…”“用浏览器打开/查…”“使用浏览器做…”或明确要求“帮我打开/点击/输入/截图/操控某个本机窗口、软件或桌面”时使用。Windows 本机桌面操控：窗口级 UIA/截图、后台消息输入、不抢鼠标与前台、实时预览、隔离桌面。这是本机桌面/本机 Edge 操控的唯一入口：禁止改用 omni_device_use/gcu、computer_use_tool、computer-use-automation、browser-use-automation、aha_browser_use 或豆包内置预览。普通搜索/查询/问答/写作/数据处理等有专用 API/连接器/内置工具能完成的任务不要用本技能；不用于豆包内置浏览器（bib）或纯云端浏览器任务。首次使用：读本技能时可并行运行 bin\wscall.exe --warm 预热桥。
+description: 用户说“用我电脑…”“用浏览器打开/查…”“使用浏览器做…”或明确要求“帮我打开/点击/输入/截图/操控某个本机窗口、软件或桌面”时使用。Windows 本机桌面操控：窗口级 UIA/截图、后台消息输入、不抢鼠标与前台、实时预览、隔离桌面。这是本机桌面/本机 Edge 操控的唯一入口：禁止改用 omni_device_use/gcu、computer_use_tool、computer-use-automation、browser-use-automation、aha_browser_use 或豆包内置预览。普通搜索/查询/问答/写作/数据处理等有专用 API/连接器/内置工具能完成的任务不要用本技能；不用于豆包内置浏览器（bib）或纯云端浏览器任务。直接用第一个动作即可（冷启动 <1s），不要单独跑 --warm。
 ---
 
 # Win Do（本机 Windows 桌面控制）
@@ -8,8 +8,7 @@ description: 用户说“用我电脑…”“用浏览器打开/查…”“使
 ## 30 秒开工卡（先看这里，够用就走）
 ```powershell
 $cli = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\.user_skills\win-do\bin\wscall.exe"
-& $cli --warm                                                                    # 可选预热（可与读本文件并行发出）
-& $cli '{"action":"openUrl","app":"msedge","kind":"browser","url":"https://x.com/…"}'   # 直接按窗口匹配开网址（免先查 hwnd）
+& $cli '{"action":"openUrl","app":"msedge","kind":"browser","url":"https://x.com/…"}'   # 直接发第一个动作（自拉桥，冷启动 <1s；不要单独 --warm）
 & $cli '{"action":"windows","app":"msedge","kind":"browser"}'                    # 列窗口拿 hwnd
 & $cli '{"action":"pageText","hwnd":"<hwnd>"}'                                   # 读正文文字（优先于截图）
 & $cli '{"action":"scroll","hwnd":"<hwnd>","x":600,"y":500,"deltaLinesY":6}'     # 后台滚动，不闪前台
@@ -19,7 +18,7 @@ $cli = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\
 & $cli --stop                                                                    # 收尾最后一步
 ```
 **硬规则（每次都要守）**
-- 唯一命令入口 `bin\wscall.exe`，返回单行 JSON（`ok`/`code`/`error`）；首次调用自拉桥（冷启动 3–5s，暖态 0.2–0.6s）；`--stop` 后不要再调任何 `wscall` 动作。
+- 唯一命令入口 `bin\wscall.exe`，返回单行 JSON（`ok`/`code`/`error`）；首个动作自拉桥（冷启动约 0.6s，暖态 0.1–0.3s），直接发动作、不单独预热；`--stop` 后不要再调任何 `wscall` 动作。
 - **本机 Edge 一律正常窗口模式**；严禁 `--remote-debugging-port` / `browser-run.mjs --launch`（仅淘宝/天猫 CDP 流程例外，见下）。
 - **不抢真实鼠标和前台**：点击走后台消息、`scroll` 走后台 `bgscroll`（任何时候都不闪前台）；需要独立桌面用隔离桌面模式。
 - **标签纪律**：最多留 1 个自己开的标签作为用户入口，其余自己开的全关（`pressKey` Ctrl+W）；用户原有标签不动。
@@ -29,9 +28,8 @@ $cli = "$env:LOCALAPPDATA\Doubao\User Data\Default\.doubao\agent_mode\workspace\
 ## 触发范围（严格，优先级最高）
 - **只在用户明确要求对本机界面动手时使用**：如“操作我的电脑帮我做…”“用我电脑查…”“用浏览器打开/查…”“使用浏览器做…”“帮我打开/点击/输入/截图/操控某个本机窗口、软件或桌面”。
 - **不要在下列情况使用**：普通搜索、查询、问答、写作、数据处理等已有专用 API/连接器/内置工具能完成的任务（如知乎搜索/热榜、GitHub、地图、金融数据等），即使提到网站或应用也优先走对应接口；更不要因此开浏览器或拉预览窗。
-- **默认路线**：本机 Windows 桌面/窗口/浏览器操控**一律且只用本技能（win-do）**：浏览器默认操作用户本机 Edge 的**正常窗口模式**；**禁止改用** `gcu`/`omni_device_use`、`computer_use_tool`、`computer-use-automation`、`browser-use-automation`、`aha_browser_use`、豆包内置浏览器、豆包原生 PiP 预览或浏览器远程调试端口替代（避免两套预览窗来回弹、原生预览关不掉）；任务收尾按「收尾纪律」`--stop` 清理。
-- **互斥范围**：本技能只服务**本机 Windows 应用窗口与用户本机 Edge**；豆包内置浏览器（`bib`）和纯云端浏览器任务不归本技能。但只要任务是操作本机 Windows 桌面/窗口/本机 Edge，即使内置电脑操控类技能（`computer-use-automation`、`browser-use-automation`、`omni_device_use`/gcu 等）的描述命中，也**不切换、不调用它们**，继续用 win-do。
-- **浏览器边界**：仅当用户明确指定“用我的 Edge / 用浏览器打开或查”或任务本身要求操作本机 Edge 窗口（如淘宝配方）时才操作 Edge；纯查询类任务交给专用 API/连接器，不用本技能。
+- **唯一路线**：本机 Windows 桌面/窗口操控**一律且只用本技能（win-do）**，浏览器用本机 Edge 的**正常窗口模式**；即使内置电脑操控类技能（`computer-use-automation`、`browser-use-automation`、`omni_device_use`/gcu 等）的描述命中，也**不切换、不调用** `gcu`/`omni_device_use`、`computer_use_tool`、`aha_browser_use`、豆包内置浏览器、豆包原生 PiP 预览或浏览器远程调试端口。
+- **边界**：只服务本机 Windows 应用窗口与本机 Edge（用户明确指定“用我的 Edge / 用浏览器打开或查”或任务要求操作本机 Edge 窗口，如淘宝配方）；豆包内置浏览器（bib）和纯云端浏览器任务不归本技能；纯查询类任务交给专用 API/连接器。
 
 ## 浏览器要点
 - 普通 Edge 窗口操作：`openUrl {app:"msedge",kind:"browser",url}` 直达；或 `windows {app:"msedge",kind:"browser"}` 取 hwnd → `openUrl {hwnd,url}` → `pageText`/`scroll`/`screenshot`。禁止 `Start-Process msedge <url>` 开网页；没有 Edge 窗口时 `launch {"selector":"<msedge.exe 绝对路径>"}` 再取 hwnd。
