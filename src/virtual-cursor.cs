@@ -19,6 +19,10 @@ class VirtualCursorApp
     const int W = 640, H = 640;
     const int OX = 320, OY = 320;        // hotspot position inside the overlay window
     const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40, SWP_HIDEWINDOW = 0x80;
+    const uint GW_HWNDPREV = 3;
+    const uint GA_ROOT = 2;
+    const int DWMWA_CLOAKED = 14;
+    const int GWL_EXSTYLE = -20, WS_EX_TOPMOST = 0x8;
     static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
@@ -45,6 +49,11 @@ class VirtualCursorApp
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+    [DllImport("user32.dll")] static extern IntPtr GetLastActivePopup(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
     [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint uPeriod);
     [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint uPeriod);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool PeekMessage(out MSG msg, IntPtr hWnd, uint min, uint max, uint remove);
@@ -290,15 +299,17 @@ class VirtualCursorApp
 
     public void CreateOverlay()
     {
-        // WS_POPUP; WS_EX_TOPMOST|WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE
-        uint ex = 0x08080000u | 0x80u | 0x20u | 0x8u;
+        // WS_POPUP; WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE。
+        // 注意不要 WS_EX_TOPMOST：指针必须和它所属的目标窗口处在同一显示层（z 序），
+        // 否则目标窗口被别的软件盖住时，指针还会浮在最上层，看起来像在点上面的软件。
+        uint ex = 0x08080000u | 0x80u | 0x20u;
         hwnd = CreateWindowEx(ex, "STATIC", "win-do-cursor", 0x80000000u, 0, 0, W, H, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         if (hwnd == IntPtr.Zero) throw new InvalidOperationException("CreateWindowEx failed");
         if (!allowCapture)
         {
             try { SetWindowDisplayAffinity(hwnd, 0x11); } catch { } // WDA_EXCLUDEFROMCAPTURE
         }
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, W, H, SWP_NOACTIVATE | SWP_HIDEWINDOW);
+        // 保持隐藏；显示时由 EnsureShown 插到目标窗口正上方。
     }
 
     public void StartInputThread()
@@ -378,6 +389,68 @@ class VirtualCursorApp
         if (!IsWindow(attachedHwnd)) return false;
         if (!GetWindowRect(attachedHwnd, out r)) return false;
         return r.Right > r.Left && r.Bottom > r.Top;
+    }
+    // 目标窗口的顶层根窗口 + 它当前活动的 owned 弹窗（例如另存为/确认对话框）。
+    IntPtr RootOf(IntPtr h)
+    {
+        if (h == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr root = GetAncestor(h, GA_ROOT);
+        return root != IntPtr.Zero ? root : h;
+    }
+    IntPtr AnchorTarget()
+    {
+        if (attachedHwnd == IntPtr.Zero || !IsWindow(attachedHwnd)) return IntPtr.Zero;
+        IntPtr root = RootOf(attachedHwnd);
+        try
+        {
+            IntPtr pop = GetLastActivePopup(root);
+            if (pop != IntPtr.Zero && pop != root && pop != hwnd && IsWindowVisible(pop) && !IsCloakedWindow(pop))
+                return pop;
+        }
+        catch { }
+        return root;
+    }
+    // 隐藏/在其他虚拟桌面上的窗口：DwmGetWindowAttribute(DWMWA_CLOAKED) 非 0。
+    bool IsCloakedWindow(IntPtr h)
+    {
+        try
+        {
+            int cloaked = 0;
+            if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out cloaked, 4) == 0) return cloaked != 0;
+        }
+        catch { }
+        return false;
+    }
+    bool IsTopmostWindow(IntPtr h)
+    {
+        try { return (GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; }
+        catch { return false; }
+    }
+    // 把指针层插在目标窗口正上方（同一 z 序层）：盖住目标窗口的其它软件也会盖住指针，
+    // 目标窗口在前台时指针才显示在它上面；不会再有指针浮在最上层压着别的软件的错位感。
+    // SetWindowPos 的 hWndInsertAfter 语义是“排在该窗口之后（下面）”，所以这里传入的是
+    // 当前压在目标窗口上方的那个窗口（InsertAfter=上方邻居 → 指针落在邻居和目标之间）。
+    void AnchorAboveTarget(bool show)
+    {
+        IntPtr target = AnchorTarget();
+        if (target == IntPtr.Zero || target == hwnd)
+        {
+            if (show) SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            return;
+        }
+        IntPtr above = GetWindow(target, GW_HWNDPREV);
+        if (!show && above == hwnd) return; // 已紧贴在目标窗口上方
+        IntPtr after;
+        if (IsTopmostWindow(target))
+        {
+            after = (above != IntPtr.Zero && IsTopmostWindow(above)) ? above : HWND_TOPMOST;
+        }
+        else
+        {
+            after = (above != IntPtr.Zero && !IsTopmostWindow(above)) ? above : IntPtr.Zero; // HWND_TOP（普通层顶部）
+        }
+        uint flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : 0u);
+        SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
     }
     void ClampToRect(ref double x, ref double y, RECT r)
     {
@@ -969,12 +1042,12 @@ static double Clamp(double v, double lo, double hi) { return v < lo ? lo : (v > 
         if (!isShown)
         {
             isShown = true;
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            AnchorAboveTarget(true);
         }
         else
         {
-            // Re-assert topmost once per gesture (not every frame) so later topmost windows can't bury it.
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // 每次手势/轮询都确保仍在目标窗口正上方（目标激活、别的窗口置顶后 z 序会变）。
+            AnchorAboveTarget(false);
         }
         lastTickAt = now;
         nextWait = 4;
@@ -1090,7 +1163,7 @@ void PollAttachedWindow(double now)
             return;
         }
         RECT r;
-        bool vis = IsWindowVisible(attachedHwnd) && !IsIconic(attachedHwnd);
+        bool vis = IsWindowVisible(attachedHwnd) && !IsIconic(attachedHwnd) && !IsCloakedWindow(RootOf(attachedHwnd));
         if (!vis || !GetWindowRect(attachedHwnd, out r) || r.Right <= r.Left || r.Bottom <= r.Top)
         {
             if (!windowSuspended)
@@ -1115,6 +1188,7 @@ void PollAttachedWindow(double now)
             alpha = 1f; compositeOpacity = 1.0; blurOpacity = 0.0; showing = false; hiding = false;
             if (hasPos) EnsureShown(now);
         }
+        if (isShown) AnchorAboveTarget(false);
         if (!hasLastWinRect)
         {
             lastWinRect = r;
