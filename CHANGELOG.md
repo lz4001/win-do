@@ -1,14 +1,21 @@
 # Changelog
 
-## 未发布（未升版本号）
+## 1.4.0 - 2026-12-21
+
+### 触发规则与操作边界
+- `SKILL.md` 明确 win-do 是本机 Windows 桌面/本机 Edge 操控的唯一入口：即使命中 `computer-use-automation`/`browser-use-automation`/`omni_device_use`/gcu 等描述也不切换、不调用内置操控或原生 PiP 预览。
+- 收尾纪律：识别/观察产生的临时截图（`screenshot` 落盘、CDP 截图、探针图等）用完即删；标签纪律保持最多留 1 个自己开的标签。
+- 边界规则：只有用户明确说“用我的键盘操作/接管我的键鼠/直接用真键鼠”才走 L1 系统输入兜底（需 `policy=full` + 对应 `*Allowed` + 显式 `takeover:true`）；用户只说“在前台操作”仅指把目标窗口置前后继续后台消息 + 虚拟指针，不碰真实键鼠；焦点/高光/预览必须始终指向同一目标窗口。
+- 隔离/虚拟桌面：用户说“自己去开个桌面/用虚拟桌面去做/开隔离桌面/后台跑别占我屏幕/别动我当前桌面”时直接走 `sandboxd.exe` 隔离桌面模式（`WinSta0\WinDoSandbox`），不再只藏在 `references/actions.md` 里。
+
+### 虚拟指针层级修复
+- `virtual-cursor.exe` 不再创建 `WS_EX_TOPMOST` 指针层：改为把指针插在目标窗口正上方（同一 z 序层），盖住目标窗口的其它软件也会盖住指针，不再出现指针浮在最上层像在点别的软件的错位观感；目标切回前台/遮挡消失后自动跟回，隐藏或 DWM cloaked（其它虚拟桌面）时隐藏。
 
 ### 启动提速与触发消歧
 - `SKILL.md` 重排为「30 秒开工卡 → 触发范围 → 浏览器要点 → 核心流程 → 防踩坑」；组件说明、隔离桌面模式等长尾内容原样移入 `references/actions.md`。文件数不变，技能条目仍只有 win-do 一个。
-- frontmatter `description` 补上“用我电脑…”“用浏览器打开/查…”“使用浏览器做…”等触发说法，并提示首次可并行 `wscall.exe --warm` 预热桥。
-- `wscall.exe --warm`：只拉起桥并 `_ping` 确认就绪，不执行动作；已起则秒回（`already:true`），可与读 SKILL.md 并行。
+- frontmatter `description` 补上“用我电脑…”“用浏览器打开/查…”“使用浏览器做…”等触发说法。去掉单独的 `--warm` 预热回合，直接发第一个动作（冷启动约 0.6s，暖态 0.1–0.3s）。
 - `openUrl` 支持免 hwnd 选择器（`app`/`title`/`kind`，与 `windows` 共用同一套过滤规则）：多个匹配取 前台→可见→首个；无匹配返回 `window_unavailable` + 可见窗口列表；返回新增 `title`。
 - 窗口过滤逻辑抽到 `lib/pure.mjs` 的 `filterWindowRows`，`windows` 与 `openUrl` 共用；`tests/unit.mjs` 增补用例，`tests/smoke.ps1` 增 `--warm` 帮助检查。
-- 未改 `VERSION`（仍为 1.3.0），未打新 tag。
 - 修复：`browser-run.mjs --launch` 的调试 profile 改为优先用用户真实调试 profile `D:\edge-debug`（桌面「逆向网页-Edge调试模式」快捷方式，`WIN_DO_EDGE_PROFILE` 可覆盖），目录不存在才退回 `%TEMP%\edge-debug-profile`；同步修正 SKILL/workflow/配方的 profile 说明，并明确不要擅自 `--stop-browser` 关掉用户正在用的调试窗口。
 
 ## 1.3.0 - 2026-12-19
