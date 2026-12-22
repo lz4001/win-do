@@ -10,7 +10,11 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { snapshotLines, extractSnapshotMeta, linesDiff, normalizeHwnd, filterWindowRows, buildDragParams, findHelperFailureInLog } from './lib/pure.mjs';
+import {
+  snapshotLines, extractSnapshotMeta, linesDiff, normalizeHwnd, filterWindowRows, findHelperFailureInLog,
+  buildGetStateParams, buildClickParams, buildMoveParams, buildDragParams, buildTypeTextParams, buildPasteParams,
+  buildPressKeyParams, buildSendKeyEventParams, buildInvokeParams, buildSetValueParams, buildScreenshotParams,
+} from './lib/pure.mjs';
 import { classifyAction, readonlyAllowed } from './lib/policy.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -849,11 +853,12 @@ const DETACHED_IDLE_MS = NO_IDLE ? 24 * 3600 * 1000 : Number(process.env.WIN_DO_
 let activeRow = null;
 let activeBeat = null;
 const ACTIVE_BEAT_MS = 8000;
-function presentTarget(row) {
+function presentTarget(row, opts = {}) {
   if (!row || !(row.hwnd || row.windowId)) return;
   activeRow = row;
   try { previews.touch(row); } catch {}
-  try { cursor.ensureBase(row); } catch {}
+  if (opts.hideCursor) { try { cursor.hide().catch(() => {}); } catch {} }
+  else { try { cursor.ensureBase(row); } catch {} }
   animator.focus(row.windowId).catch(() => {});
   if (!activeBeat) {
     activeBeat = setInterval(() => {
@@ -1282,13 +1287,6 @@ function resolvePointerSpace(row, args) {
   return out;
 }
 
-function buildWindowActionParams(row, args) {
-  const p = { appHandle: row.appHandle, windowId: row.windowId };
-  const copy = ['relative', 'useSystemInput', 'mouseButton', 'modifiers', 'clickCount', 'holdMs', 'snapshotId', 'elementId', 'x', 'y', 'fromX', 'fromY', 'toX', 'toY', 'deltaLinesX', 'deltaLinesY', 'value', 'text', 'format', 'key', 'direction', 'steps', 'durationMs'];
-  for (const k of copy) if (args[k] !== undefined) p[k] = args[k];
-  return p;
-}
-
 function fallbackPointer(method, args) {
   if (method === 'click') {
     if (typeof args.x === 'number' && typeof args.y === 'number') {
@@ -1317,9 +1315,12 @@ function fallbackPointer(method, args) {
 async function windowCall(row, method, params, args = {}, pointerMethod = false) {
   await getAppForRow(row);
   if (params.appHandle === undefined) params.appHandle = row.appHandle;
-  const fallback = pointerMethod ? fallbackPointer(method, args) : null;
-  // 接管即亮：预览窗 + 钴蓝高光 + 指针基点（窗口中心），动作开始前就到位。
-  presentTarget(row);
+  // 真实接管/完全仿人类：不画虚拟指针动画，直接走系统输入（高亮与预览仍保持焦点一致）。
+  const humanInput = !!(args && (args.takeover === true || args.useSystemInput === true));
+  const usePrepare = pointerMethod && !humanInput;
+  const fallback = usePrepare ? fallbackPointer(method, args) : null;
+  // 接管即亮：预览窗 + 钴蓝高光（后台模式另有虚拟指针基点中心），动作开始前就到位。
+  presentTarget(row, { hideCursor: humanInput });
   const sysTouch = isSystemTouch(method, args);
   let prevFg = '';
   if (sysTouch) prevFg = await getForegroundHwnd();
@@ -1327,8 +1328,8 @@ async function windowCall(row, method, params, args = {}, pointerMethod = false)
   guiBusy++;
   try {
     result = await helper.call(method, params, {
-      prepare: !!pointerMethod,
-      onPrepare: pointerMethod ? async (frame) => {
+      prepare: usePrepare,
+      onPrepare: usePrepare ? async (frame) => {
         // 带位置的鼠标动作（click/drag/hover/mouseMove）驱动虚拟指针：移动动画完成后才执行动作。
         if (method !== 'click' && method !== 'drag' && method !== 'mouseMove') return;
         let ptr = frame && frame.pointer ? frame.pointer : null;
@@ -1377,6 +1378,9 @@ async function handleActionInner(args) {
       if (sub.hwnd === undefined && sub.windowId === undefined && args.hwnd !== undefined) sub.hwnd = args.hwnd;
       if (sub.windowId === undefined && args.windowId !== undefined) sub.windowId = args.windowId;
       if (sub.timeoutMs === undefined && args.timeoutMs !== undefined) sub.timeoutMs = args.timeoutMs;
+      // 顶层显式声明真键鼠/仿人类接管时，子步骤不得悄悄降级回后台输入。
+      if (sub.takeover === undefined && args.takeover !== undefined) sub.takeover = args.takeover;
+      if (sub.useSystemInput === undefined && args.useSystemInput !== undefined) sub.useSystemInput = args.useSystemInput;
       try {
         const r = await handleAction(sub);
         results.push(r);
@@ -1436,8 +1440,7 @@ async function handleActionInner(args) {
     }
     case 'snapshot': {
       const row = await rowCache();
-      const p = { appHandle: row.appHandle, windowId: row.windowId, maxElements: args.maxElements || 2000, maxDepth: args.maxDepth || 25 };
-      for (const k of ['details', 'showDiff', 'includeMenus']) if (args[k] !== undefined) p[k] = args[k];
+      const p = buildGetStateParams(row, args);
       const res = await windowCall(row, 'getState', p);
       const rawTree = String(res.tree || '');
       const allLines = snapshotLines(rawTree);
@@ -1502,7 +1505,7 @@ async function handleActionInner(args) {
         try {
           // Direct capture: no preview touch, no border animator, no user cursor.
           await getAppForRow(row);
-          const res = await helper.call('screenshot', { appHandle: row.appHandle, windowId: row.windowId });
+          const res = await helper.call('screenshot', buildScreenshotParams(row));
           const b64 = res && res.data ? res.data : '';
           if (b64) { fs.writeFileSync(tmpFile, Buffer.from(b64, 'base64')); got = true; }
         } catch (e) {}
@@ -1539,7 +1542,7 @@ async function handleActionInner(args) {
       const rawFile = path.join(SHOT_DIR, `${ts}-${row.windowId}.png`);
       let res;
       try {
-        res = await windowCall(row, 'screenshot', { appHandle: row.appHandle, windowId: row.windowId });
+        res = await windowCall(row, 'screenshot', buildScreenshotParams(row));
         const b64 = res.data || '';
         if (!b64) throw new Error('empty window capture');
         fs.writeFileSync(rawFile, Buffer.from(b64, 'base64'));
@@ -1602,105 +1605,100 @@ async function handleActionInner(args) {
     case 'click': {
       const row = await rowCache();
       const a = resolvePointerSpace(row, args);
-      const p = buildWindowActionParams(row, a);
-      if (a.elementId) {
-        if (!a.snapshotId && a.snapId) p.snapshotId = a.snapId;
-        if (!p.snapshotId) throw fail('invalid_argument', 'elementId 需要同时提供 snapshotId');
-      } else {
-        if (typeof a.x !== 'number' || typeof a.y !== 'number') throw fail('invalid_argument', 'click 需要 x/y 或 elementId+snapshotId');
-        if (typeof a.label === 'number' && a.snapId && !snapshotStore.has(String(a.snapId))) throw fail('stale_snapshot', 'snapId has expired; take a fresh snapshot');
+      if (!a.elementId && typeof a.label === 'number' && (a.snapId || a.snapshotId) && !snapshotStore.has(String(a.snapId || a.snapshotId))) {
+        throw fail('stale_snapshot', 'snapId has expired; take a fresh snapshot');
       }
-      const res = await windowCall(row, 'click', p, a, true);
-      return { ok: true, windowId: row.windowId, result: res, ...(a._shotMapped ? { mapped: { x: a.x, y: a.y } } : {}) };
+      const p = buildClickParams(row, a);
+      const ptrArgs = Object.assign({}, a, p);
+      const res = await windowCall(row, 'click', p, ptrArgs, true);
+      return { ok: true, windowId: row.windowId, result: res, ...(a._shotMapped ? { mapped: { x: p.x, y: p.y } } : {}) };
     }
     case 'hover':
     case 'mouseMove':
     case 'mousemove': {
       const row = await rowCache();
       const a = resolvePointerSpace(row, args);
-      const p = buildWindowActionParams(row, a);
-      if (a.elementId) { if (!a.snapshotId) throw fail('invalid_argument', 'elementId 需要 snapshotId'); }
-      else if (typeof a.x !== 'number' || typeof a.y !== 'number') throw fail('invalid_argument', 'hover 需要 x/y');
-      const res = await windowCall(row, 'mouseMove', p, a, true);
+      const p = buildMoveParams(row, a);
+      const ptrArgs = Object.assign({}, a, p);
+      const res = await windowCall(row, 'mouseMove', p, ptrArgs, true);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'drag': {
       const row = await rowCache();
       const a = resolvePointerSpace(row, args);
-      if ([a.fromX, a.fromY, a.toX, a.toY].some(v => typeof v !== 'number' || !Number.isFinite(v))) throw fail('invalid_argument', 'drag 需要 fromX/fromY/toX/toY');
       const p = buildDragParams(row, a);
-      if ([p.fromX, p.fromY, p.toX, p.toY].some(v => v < 0)) throw fail('invalid_argument', 'drag 坐标必须是非负的窗口物理像素');
-      const res = await windowCall(row, 'drag', p, a, true);
+      const ptrArgs = Object.assign({}, a, p);
+      const res = await windowCall(row, 'drag', p, ptrArgs, true);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'scroll': {
       const row = await rowCache();
       const a = resolvePointerSpace(row, args);
       if (typeof a.x !== 'number' || typeof a.y !== 'number') throw fail('invalid_argument', 'scroll 需要 x/y');
-      let px = a.x, py = a.y;
-      if (a.relative) {
+      let px = Math.round(a.x), py = Math.round(a.y);
+      if (a.relative === true && !a.space) {
         const rb = row.bounds || { width: 0, height: 0 };
-        px = Math.round(rb.width * a.x / 1000); py = Math.round(rb.height * a.y / 1000);
+        px = Math.round((Number(rb.width) || 0) * a.x / 1000);
+        py = Math.round((Number(rb.height) || 0) * a.y / 1000);
       }
       const dY = Number(a.deltaLinesY) || 0;
       const dX = Number(a.deltaLinesX) || 0;
       if (!dY && !dX) throw fail('invalid_argument', 'scroll 需要 deltaLinesY 或 deltaLinesX');
-      presentTarget(row);
+      const humanInput = a.takeover === true || a.useSystemInput === true;
+      presentTarget(row, { hideCursor: humanInput });
       guiBusy++;
-      let bg;
       try {
-        // 指针先滑到落点播滚动光圈；滚轮走 PostMessage 后台消息，不切前台、不动真实鼠标
-        await cursor.point(row, { x: px, y: py, gesture: { kind: 'scroll' } }, 6000);
         const rb = row.bounds || { x: 0, y: 0 };
         const sx = Math.round((Number(rb.x) || 0) + px);
         const sy = Math.round((Number(rb.y) || 0) + py);
-        bg = await nativeCall(['bgscroll', String(row.hwnd), String(sx), String(sy), String(dY), String(dX)]);
+        if (humanInput) {
+          // 真键鼠/完全仿人类：真实移动系统光标并发送系统滚轮事件，不走后台 PostMessage。
+          const res = await nativeCall(['realwheel', String(sx), String(sy), String(dY), String(dX)]);
+          if (!res || res.ok === false) throw fail((res && res.code) || 'action_failed', (res && res.error) || 'real scroll failed');
+          return { ok: true, windowId: row.windowId, result: Object.assign({ scroll: 'system', dy: dY, dx: dX, realCursor: true }, res) };
+        }
+        // 指针先滑到落点播滚动光圈；滚轮走 PostMessage 后台消息，不切前台、不动真实鼠标
+        await cursor.point(row, { x: px, y: py, gesture: { kind: 'scroll' } }, 6000);
+        const bg = await nativeCall(['bgscroll', String(row.hwnd), String(sx), String(sy), String(dY), String(dX)]);
         if (!bg || bg.ok === false) throw fail((bg && bg.code) || 'action_failed', (bg && bg.error) || 'background scroll failed');
+        return { ok: true, windowId: row.windowId, result: { scroll: 'background', dy: dY, dx: dX, target: bg.target, sent: bg.sent, foregroundUntouched: true } };
       } finally { guiBusy--; }
-      return { ok: true, windowId: row.windowId, result: { scroll: 'background', dy: dY, dx: dX, target: bg.target, sent: bg.sent, foregroundUntouched: true } };
     }
     case 'type':
     case 'typeText': {
       const row = await rowCache();
-      if (typeof args.text !== 'string') throw fail('invalid_argument', 'type 需要 text');
-      const p = { appHandle: row.appHandle, windowId: row.windowId, text: args.text };
+      const p = buildTypeTextParams(row, args);
       const res = await windowCall(row, 'typeText', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'paste': {
       const row = await rowCache();
-      if (typeof args.text !== 'string') throw fail('invalid_argument', 'paste 需要 text');
-      const p = { appHandle: row.appHandle, windowId: row.windowId, text: args.text };
-      if (args.format) p.format = args.format;
+      const p = buildPasteParams(row, args);
       const res = await windowCall(row, 'paste', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'key':
     case 'pressKey': {
       const row = await rowCache();
-      if (!args.key) throw fail('invalid_argument', 'key 需要 key');
-      const p = buildWindowActionParams(row, args);
+      const p = buildPressKeyParams(row, args);
       const res = await windowCall(row, 'pressKey', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'sendKeyEvent': {
       const row = await rowCache();
-      if (!args.key || !args.direction) throw fail('invalid_argument', 'sendKeyEvent 需要 key/direction');
-      const p = buildWindowActionParams(row, args);
+      const p = buildSendKeyEventParams(row, args);
       const res = await windowCall(row, 'sendKeyEvent', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'invoke': {
       const row = await rowCache();
-      if (!args.snapshotId || !args.elementId) throw fail('invalid_argument', 'invoke 需要 snapshotId + elementId');
-      const p = buildWindowActionParams(row, args);
+      const p = buildInvokeParams(row, args);
       const res = await windowCall(row, 'invoke', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
     case 'setValue': {
       const row = await rowCache();
-      if (!args.snapshotId || !args.elementId || args.value === undefined) throw fail('invalid_argument', 'setValue 需要 snapshotId + elementId + value');
-      const p = buildWindowActionParams(row, args);
+      const p = buildSetValueParams(row, args);
       const res = await windowCall(row, 'setValue', p, args, false);
       return { ok: true, windowId: row.windowId, result: res };
     }
@@ -1791,7 +1789,8 @@ async function handleActionInner(args) {
         const ka = { key };
         if (modifiers) ka.modifiers = modifiers;
         if (args.useSystemInput !== undefined) ka.useSystemInput = args.useSystemInput;
-        const p = buildWindowActionParams(row, ka);
+        if (args.takeover === true) ka.takeover = true;
+        const p = buildPressKeyParams(row, ka);
         return windowCall(row, 'pressKey', p, ka, false);
       };
       // Reuse the current tab when it is still a blank new-tab page (e.g. the
@@ -1806,7 +1805,7 @@ async function handleActionInner(args) {
       try {
         if (newTab) { await keyCall('T', ['CTRL']); opened = true; await sleep(650); }
         await keyCall('L', ['CTRL']); await sleep(220);
-        const tp = { appHandle: row.appHandle, windowId: row.windowId, text: url };
+        const tp = buildTypeTextParams(row, { text: url });
         for (let i = 0; i < 5 && !typed; i++) {
           try { await windowCall(row, 'typeText', tp, args, false); typed = true; }
           catch (e) {

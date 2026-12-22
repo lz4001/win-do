@@ -8,13 +8,13 @@
 | `monitors` | — | 显示器 bounds/workingArea/primary/deviceName |
 | `snapshot` | `hwnd maxElements? maxDepth? interactableOnly? find? root? depth? sinceSnapId?` | 窗口 UIA 树；返回 `snapId`/`snapshotId`/`tree`/`elements[{label,elementId,controlType,name,automationId}]`/`count`；`sinceSnapId` 返回 diff；`find` 正则过滤；`root` 子树；`interactableOnly:true` 只留带 patterns 节点 |
 | `screenshot` | `hwnd` 或 `fullScreen:true`；`region? [x,y,w,h] maxWidth? maxEdge?` | 存 `%LOCALAPPDATA%\win-do\shots\`；返回 `shotId/path/width/height/imageSize/scale/screenRect/bounds/regionApplied`；`scale`≈图像像素÷窗口物理像素；`space:"image"`+`shotId` 自动换算 |
-| `click` | `hwnd elementId+snapshotId` 或 `hwnd x+y`；`space? "image"/"screen"` `shotId?` `label?` `clickCount? mouseButton? modifiers? holdMs?` | 后台点击；默认 x/y 为窗口物理像素；`space:"image"` 配 `shotId` 按 scale/裁剪换算；`space:"screen"` 用屏幕绝对坐标 |
-| `hover` / `mouseMove` | `hwnd x+y` 或 `elementId+snapshotId` | 后台移动（会把虚拟指针带动画移过去，不改真实鼠标） |
-| `drag` | `hwnd fromX/fromY/toX/toY`；可选 `durationMs`（默认 360，范围 1–5000）、`steps`（默认 24，范围 1–240）、`relative`（坐标按窗口宽高 0–999 千分比）、`mouseButton`、`modifiers`、`snapshotId`；真实接管用 `useSystemInput:true`/`takeover:true` | 后台拖拽并播拖拽动画；服务端按 helper 的 drag schema 组装请求（固定带 `durationMs`+`steps`，不透传多余字段） |
-| `scroll` | `hwnd x+y deltaLinesX? deltaLinesY?` | 后台滚动：指针先滑到落点播滚动光圈，再经 `winnative bgscroll` 向目标窗口 PostMessage `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`（`deltaLinesY` 正数=向下滚）。**不切前台、不动真实鼠标**，前台不是目标窗口也不会闪；返回 `result.scroll:"background"`。
+| `click` | `hwnd elementId+snapshotId` 或 `hwnd x+y`；`space? "image"/"screen"` `shotId?` `relative?` `label?` `clickCount?`（1|2）`mouseButton?` `modifiers?` `holdMs?` | 后台点击；默认 x/y 为窗口物理像素，`relative:true` 按窗口宽高 0–999 千分比换算；`space:"image"` 配 `shotId` 按 scale/裁剪换算；`space:"screen"` 用屏幕绝对坐标。真实接管加 `takeover:true`/`useSystemInput:true`（服务端按 helper click schema 严格组装，不把 `relative/takeover` 等字段传给 helper） |
+| `hover` / `mouseMove` | `hwnd x+y` 或 `elementId+snapshotId`；`relative?`；真实接管 `takeover:true`/`useSystemInput:true` | 默认后台移动（会把虚拟指针带动画移过去，不改真实鼠标）；`relative:true` 按 0–999 换算；真实接管时 helper 用系统鼠标移动真实光标，不播虚拟指针动画 |
+| `drag` | `hwnd fromX/fromY/toX/toY`；可选 `durationMs`（默认 360，范围 1–5000）、`steps`（默认 24，范围 1–240）、`relative`（坐标按窗口宽高 0–999 千分比）、`mouseButton`、`modifiers`、`snapshotId`；真实接管用 `useSystemInput:true`/`takeover:true` | 后台拖拽并播拖拽动画；服务端按 helper 的 drag schema 组装请求（固定带 `durationMs`+`steps`，不透传多余字段；`modifiers` 自动转小写并校验枚举） |
+| `scroll` | `hwnd x+y deltaLinesX? deltaLinesY?`；`relative?`；真实接管 `takeover:true`/`useSystemInput:true` | 默认后台滚动：指针先滑到落点播滚动光圈，再经 `winnative bgscroll` 向目标窗口 PostMessage `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`（`deltaLinesY` 正数=向下滚）。**不切前台、不动真实鼠标**，返回 `result.scroll:"background"`。真实接管时改走 `winnative realwheel`：把真实光标移到落点并发送系统滚轮事件，返回 `result.scroll:"system"` |
 | `type` / `typeText` | `hwnd text` | 文本输入（系统输入，短闪后还原） |
-| `key` / `pressKey` | `hwnd key modifiers?` | 按键（后台键盘消息，部分控件需先聚焦） |
-| `paste` | `hwnd text format?` | 粘贴（系统输入） |
+| `key` / `pressKey` | `hwnd key modifiers?` | 按键（后台键盘消息，部分控件需先聚焦）；真实接管带 `takeover:true` 时自动转 `useSystemInput:true` |
+| `paste` | `hwnd text format?`（text|html）；可选 `maxClipboardBytes? pasteReadTimeoutMs? maxElements? maxDepth?` | 粘贴（系统输入）。helper 的 paste schema 把 `maxClipboardBytes/pasteReadTimeoutMs/maxElements/maxDepth` 列为必填，服务端自动补默认值（1MB / 3000ms / 2000 / 25）再发，不再因缺字段被 helper 断开 |
 | `invoke` | `hwnd snapshotId elementId` | UIA Invoke |
 | `setValue` | `hwnd snapshotId elementId value` | UIA 赋值 |
 | `get` | `hwnd elementName` 或 `label+snapId`；`property?` | 读单个 UIA 属性，闭集：`value|bounds|name|enabled|patterns|automationId|offscreen|controlType|toggle|selected`；无 ValuePattern 时 value=null 并附 note |
@@ -50,7 +50,17 @@
 - **所有鼠标操作都有动画**：`click`/`drag`/`hover`/`mouseMove`/`scroll` 都会驱动虚拟指针沿轨迹滑到目标点并播放对应效果（移动有 0.53s 彗星光圈拖尾；点击按下时箭头快速缩到 0.91、fog 光晕放大 12% 再回弹，并有一圈 #339cff 落点涟漪从 5px 扩散到 26px、260ms 淡出；滚动/拖拽也有相同光圈反馈）；点击/拖动/滚动在移动动画完成后才执行真实操作，两个点击点之间自动连线移动。元素级 `click elementId` 尽量按元素中心移动；`invoke`/`setValue`/`typeText` 等无坐标动作保持指针位置不动。
 - **窗口跟随与关闭清理**：指针在目标窗口内按相对位置绑定——窗口移动或缩放时按原相对位置映射并继续限制在窗口范围内（顶部不会跳到最底部）；目标窗口关闭或最小化时指针自动隐藏，新窗口接管时重新在中心出现。
 - **同层遮挡**：指针覆盖层不是置顶窗口，而是始终插在目标窗口正上方（同一 z 序层）；别的软件盖住目标窗口时指针也被一起盖住，不会浮在最上层造成“点在别的软件上”的错觉；目标回到最前/遮挡消失后自动恢复可见，目标隐藏或切到其他虚拟桌面（DWM cloaked）时隐藏。
+- **真实接管不播虚拟指针**：用户授权真键鼠/完全仿人类时，鼠标动作不再走虚拟指针动画（`presentTarget` 隐藏指针、`windowCall` 不传 `prepare`），避免与真实系统光标同时出现两个指针；钴蓝高光与预览窗仍保持与目标窗口一致。
 - **Codex 同款光标**：从 `codex-computer-use.exe` 逆向出的原生绘制逻辑复刻——Direct2D 矢量 13 点多边形（归一化坐标，18 逻辑px 盒，画布 126），填充 RGB(0.03,0.03,0.03) 不透明、描边白色 alpha 0.8、线宽 2/18 盒；4× 超采样光栅化，按 Codex 原始 18px 1:1 尺寸显示，热点对准设计盒原点（画布 58.5,58.5）。fog 光晕＝剪影高斯模糊 #339cff、alpha 0.5、σ16 逻辑px（逆向常量）；拖尾只留 fog 光圈残影（箭头不残影），点击另有缩放 + 涟漪反馈。`--capture` 允许被截图（调试用），默认 `WDA_EXCLUDEFROMCAPTURE`。
+
+## 真实接管与完全仿人类
+
+- **两级授权**：
+  1. 用户明确说“用我的键盘操作 / 接管我的键鼠 / 直接用真键鼠”等：本任务授权 L1 真实输入，不再受“后台优先”限制。交互动作带 `takeover:true`（服务端自动映射为 helper 的 `useSystemInput:true`；`scroll` 映射为 `realwheel`；`mouse down/up` 仍走 `mouse` 动作并需 `takeover:true`）。`sequence` 顶层与 `openUrl` 会把 `takeover:true`/`useSystemInput` 下发给每个子步骤，不允许某一步悄悄降级。
+  2. 用户在此基础上再明确说“完全仿人类 / 强制真实点击模拟 / 最优先真实输入 / 不要后台消息或虚拟指针”等：进入强制的“完全仿人类”模式。所有交互动作只走真实系统鼠标/键盘/滚轮：`click`/`hover`/`drag` 走 helper 系统输入，`scroll` 走 `winnative realwheel`，`typeText`/`paste` 保持系统输入，`pressKey`/`sendKeyEvent` 带 `useSystemInput:true`；凡坐标可点的场景不用 `invoke`/`setValue` 替代真实点击/键入。
+- **不播虚拟指针**：`windowCall` 检测到 `takeover:true` 或 `useSystemInput:true` 时跳过 `prepare`+虚拟指针动画并隐藏虚拟指针，真实光标由系统输入接管；高亮边框与预览窗仍随焦点/目标窗口保持一致。
+- **策略门与失败语义**：L1 需要 `%LOCALAPPDATA%\win-do\policy.json` 为 `policy:"full"` + `takeoverAllowed:true`，`mouse` 另需 `mouseInjectAllowed:true`（键盘注入相关如启用 `keyInjectAllowed` 同样要开），且请求显式带 `takeover:true`。门禁未放行时停下说明并请用户确认，不得绕过策略门，也不得静默降级回后台消息或虚拟指针。
+- **隔离桌面不适用**：隔离桌面模式仍只用后台消息/虚拟指针/窗口级截图，不启用真实键鼠或“完全仿人类”；用户要求完全仿人类时不要开隔离桌面，直接在当前真实桌面操作。
 
 ## 前台归还（foreground return）
 

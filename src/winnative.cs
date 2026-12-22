@@ -456,6 +456,31 @@ class WinNative
         catch (Exception ex) { return "{\"ok\":false,\"code\":\"mouse_inject_unavailable\",\"error\":" + Q(ex.Message) + "}"; }
     }
 
+    // 真实滚轮（L1 真键鼠/完全仿人类）：移动系统光标到目标点并发送系统鼠标滚轮事件。
+    // 与 bgscroll 相反：这是真正会占用用户鼠标的输入，必须经策略门显式 takeover:true 才调用。
+    static string HandleRealWheel(string[] a)
+    {
+        try
+        {
+            if (a.Length < 4) return "{\"ok\":false,\"code\":\"invalid_argument\",\"error\":\"realwheel needs sx sy dy dx\"}";
+            int sx = 0, sy = 0;
+            int.TryParse(a[0], out sx); int.TryParse(a[1], out sy);
+            double dy = 0, dx = 0;
+            double.TryParse(a[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dy);
+            double.TryParse(a[3], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dx);
+            // API 约定 deltaLinesY 正数=向下滚；Win32 MOUSEEVENTF_WHEEL 正 delta=向上滚，故取反
+            int wdy = -(int)Math.Round(dy * 120.0);
+            int wdx = (int)Math.Round(dx * 120.0);
+            if (dy != 0.0 && wdy == 0) wdy = dy > 0 ? -120 : 120;
+            if (dx != 0.0 && wdx == 0) wdx = dx > 0 ? 120 : -120;
+            bool moved = SetCursorPos(sx, sy);
+            if (wdy != 0) mouse_event(0x0800, 0, 0, unchecked((uint)wdy), UIntPtr.Zero);
+            if (wdx != 0) mouse_event(0x01000, 0, 0, unchecked((uint)wdx), UIntPtr.Zero);
+            return "{\"ok\":true,\"moved\":" + B(moved) + ",\"x\":" + sx + ",\"y\":" + sy + ",\"wheelY\":" + wdy + ",\"wheelX\":" + wdx + "}";
+        }
+        catch (Exception ex) { return "{\"ok\":false,\"code\":\"mouse_inject_unavailable\",\"error\":" + Q(ex.Message) + "}"; }
+    }
+
     // 后台滚轮：PostMessage WM_MOUSEWHEEL / WM_MOUSEHWHEEL 给目标窗口（光标点处最深子窗口），
     // 不调用 SetForegroundWindow、不移动真实鼠标、不发系统输入，前台窗口不受影响。
     static string HandleBgScroll(string[] a)
@@ -611,6 +636,7 @@ class WinNative
                 case "mouse": Console.WriteLine(HandleMouse(rest)); break;
                 case "doctext": Console.WriteLine(HandleDocText(rest)); break;
                 case "bgscroll": Console.WriteLine(HandleBgScroll(rest)); break;
+                case "realwheel": Console.WriteLine(HandleRealWheel(rest)); break;
                 case "idle":
                     {
                         LASTINPUTINFO li = new LASTINPUTINFO(); li.cbSize = (uint)Marshal.SizeOf(li);
