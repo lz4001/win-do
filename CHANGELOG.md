@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.2 - 2026-12-22
+
+### helper schema 全量对齐与真实输入接管
+- `lib/pure.mjs` 按 `CuaProtocol.dll` 内嵌 schema 为全部 helper 动作增加独立参数构造器，禁止多余字段；修复 `paste` 缺必填字段、`click`/`hover` 的 `relative:true` 直接透传导致 helper 断连的问题；`relative` 统一按 0–999 千分比换算。
+- 新增“真实接管 / 完全仿人类”两级规则：`takeover:true` / `useSystemInput:true` 映射 helper 系统输入、隐藏虚拟指针并跳过其动画；`scroll` 真实接管走 `winnative realwheel`；`sequence` / `openUrl` 继承 takeover；`tests/unit.mjs` 增至 12 条（含从 `CuaProtocol.dll` 提取 schema 校验全部构造器）。
+
+### 运行时加固与稳定性
+- `activate` 失败返回中文 `FOREGROUND_DENIED` 说明，提示先手动点目标窗口或任务栏。
+- 真实接管 `click` / `drag` 增加动作前后前台校验：前后目标都不在前台且 helper 返回 `foregroundChanged:null` 时返回 `input_ineffective`，不再假报成功；其他情况附 `warning` / `verification`。
+- 真实接管 / 完全仿人类模式下动作后不再归还前台（含带 `takeover:true` 的 `openUrl` / `activate` / `show` / `launch`），避免连续操作焦点被打断；普通模式保持原设计。
+- 修复 `--stop` 残留：`CuaAnimator.close()` 不再因提前置空 `this.proc` 触发 `ensure()` 重拉新进程；`CuaHelper` 跟踪全部子进程，socket 断开/重启时清理旧 helper，旧进程退出不影响新连接；`--stop` 等待 helper / animator / 虚拟指针 / 预览窗 / 原生管道全部退出后再返回 `stopped:true`。
+- `screenshot` 支持 `fullScreen:true` 与 `region` 同时使用（先裁剪再缩放），非法/越界 `region` 返回 `invalid_argument` 并清理临时文件。
+- 文档补充 FL Studio 等自绘 UI 后台 `click` / `scroll` 不可靠的说明、独立顶层弹窗 hwnd 处理流程及 `realwheel` 用法。
+
 ## 1.4.1 - 2026-12-22
 
 ### 拖拽修复与 helper 错误透出
