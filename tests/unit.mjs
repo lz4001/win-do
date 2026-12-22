@@ -1,6 +1,6 @@
 // win-do 纯函数与策略表单测：node tests/unit.mjs
 import assert from 'node:assert/strict';
-import { snapshotLines, extractSnapshotMeta, linesDiff, normalizeHwnd, filterWindowRows } from '../lib/pure.mjs';
+import { snapshotLines, extractSnapshotMeta, linesDiff, normalizeHwnd, filterWindowRows, buildDragParams, findHelperFailureInLog } from '../lib/pure.mjs';
 import { classifyAction, readonlyAllowed } from '../lib/policy.mjs';
 
 let passed = 0;
@@ -87,6 +87,37 @@ t('readonlyAllowed allows reads and blocks writes (clipboard write blocked)', ()
   assert.equal(readonlyAllowed('activate', {}), false);
   assert.equal(readonlyAllowed('mouse', {}), false);
   assert.equal(readonlyAllowed('sequence', {}), true);
+});
+
+t('buildDragParams matches helper schema (durationMs+steps required, no extra fields)', () => {
+  const row = { appHandle: 'app1', windowId: 'w1', bounds: { width: 1000, height: 500 } };
+  const p = buildDragParams(row, { fromX: 84, fromY: 480, toX: 420, toY: 290, takeover: true, durationMs: 900, extra: 'x' });
+  assert.deepEqual(Object.keys(p).sort(), ['appHandle', 'durationMs', 'fromX', 'fromY', 'steps', 'toX', 'toY', 'useSystemInput', 'windowId'].sort());
+  assert.equal(p.durationMs, 900);
+  assert.equal(p.steps, 24);
+  assert.equal(p.useSystemInput, true);
+  assert.equal(p.takeover, undefined);
+  assert.equal(p.fromX, 84);
+  const d = buildDragParams(row, { fromX: 100, fromY: 200, toX: 300, toY: 400 });
+  assert.equal(d.durationMs, 360);
+  assert.equal(d.steps, 24);
+  assert.equal(d.useSystemInput, undefined);
+  const r = buildDragParams(row, { relative: true, fromX: 100, fromY: 500, toX: 900, toY: 100, durationMs: 99999, steps: 999 });
+  assert.equal(r.fromX, 100); assert.equal(r.fromY, 250); assert.equal(r.toX, 900); assert.equal(r.toY, 50);
+  assert.equal(r.durationMs, 5000); assert.equal(r.steps, 240);
+});
+
+t('findHelperFailureInLog extracts the last failure headline', () => {
+  const log = [
+    '[2026-12-22T04:07:05.1+00:00] FirstChanceException PID=7912 Thread=12',
+    'DeepSeek.Cua.Protocol.NativeFailure: The request does not match the CUA operation schema',
+    '   在 DeepSeek.Cua.Protocol.NativeRequest.Parse(JsonElement value)',
+    '[2026-12-22T04:07:07.6+00:00] FirstChanceException PID=7912 Thread=12',
+    'DeepSeek.Cua.Protocol.NativeFailure: Another real failure',
+    '   在 Foo.Bar()',
+  ].join('\n');
+  assert.equal(findHelperFailureInLog(log), 'DeepSeek.Cua.Protocol.NativeFailure: Another real failure');
+  assert.equal(findHelperFailureInLog(''), '');
 });
 
 console.log(`UNIT OK (${passed} tests)`);

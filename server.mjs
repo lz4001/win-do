@@ -10,7 +10,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { snapshotLines, extractSnapshotMeta, linesDiff, normalizeHwnd, filterWindowRows } from './lib/pure.mjs';
+import { snapshotLines, extractSnapshotMeta, linesDiff, normalizeHwnd, filterWindowRows, buildDragParams, findHelperFailureInLog } from './lib/pure.mjs';
 import { classifyAction, readonlyAllowed } from './lib/policy.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -80,6 +80,21 @@ process.on('exit', () => { try { flushLog(); } catch {} });
 // ---------------------------------------------------------------------------
 // DSH CUA Windows helper client (JSONL over its private named pipe)
 // ---------------------------------------------------------------------------
+// helper 在协议层解析失败时只会写自己的日志然后断开连接，不回错误帧；
+// 连接断开时读一下它最近的日志尾部，把真实原因（如 schema 不匹配）带回给调用方。
+function readRecentHelperFailure(maxAgeMs = 5000) {
+  try {
+    const logFile = path.join(CUA_DIR, 'dsh-cua-windows.log');
+    const st = fs.statSync(logFile);
+    if (Date.now() - st.mtimeMs > maxAgeMs) return '';
+    const len = Math.min(st.size, 16384);
+    const fd = fs.openSync(logFile, 'r');
+    const buf = Buffer.alloc(len);
+    try { fs.readSync(fd, buf, 0, len, st.size - len); } finally { fs.closeSync(fd); }
+    return findHelperFailureInLog(buf.toString('utf8'));
+  } catch {}
+  return '';
+}
 class CuaHelper {
   constructor() {
     this.child = null;
@@ -165,7 +180,9 @@ class CuaHelper {
       if (this.pending) {
         const p = this.pending;
         this.pending = null;
-        p.reject(new Error(`dsh-cua-windows helper 已退出 (${code}, ${sig})`));
+        const detail = readRecentHelperFailure();
+        if (detail) log('[cua-helper failure]', detail);
+        p.reject(new Error(`dsh-cua-windows helper 已退出 (${code}, ${sig})` + (detail ? `：${detail}` : '')));
       }
     });
 
@@ -178,7 +195,9 @@ class CuaHelper {
       if (this.pending) {
         const p = this.pending;
         this.pending = null;
-        p.reject(new Error('dsh-cua-windows helper 连接已断开'));
+        const detail = readRecentHelperFailure();
+        if (detail) log('[cua-helper failure]', detail);
+        p.reject(new Error('dsh-cua-windows helper 连接已断开' + (detail ? `：${detail}` : '')));
       }
     });
     await new Promise((resolve, reject) => {
@@ -1608,8 +1627,9 @@ async function handleActionInner(args) {
     case 'drag': {
       const row = await rowCache();
       const a = resolvePointerSpace(row, args);
-      const p = buildWindowActionParams(row, a);
-      if ([a.fromX, a.fromY, a.toX, a.toY].some(v => typeof v !== 'number')) throw fail('invalid_argument', 'drag 需要 fromX/fromY/toX/toY');
+      if ([a.fromX, a.fromY, a.toX, a.toY].some(v => typeof v !== 'number' || !Number.isFinite(v))) throw fail('invalid_argument', 'drag 需要 fromX/fromY/toX/toY');
+      const p = buildDragParams(row, a);
+      if ([p.fromX, p.fromY, p.toX, p.toY].some(v => v < 0)) throw fail('invalid_argument', 'drag 坐标必须是非负的窗口物理像素');
       const res = await windowCall(row, 'drag', p, a, true);
       return { ok: true, windowId: row.windowId, result: res };
     }

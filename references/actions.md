@@ -10,7 +10,7 @@
 | `screenshot` | `hwnd` 或 `fullScreen:true`；`region? [x,y,w,h] maxWidth? maxEdge?` | 存 `%LOCALAPPDATA%\win-do\shots\`；返回 `shotId/path/width/height/imageSize/scale/screenRect/bounds/regionApplied`；`scale`≈图像像素÷窗口物理像素；`space:"image"`+`shotId` 自动换算 |
 | `click` | `hwnd elementId+snapshotId` 或 `hwnd x+y`；`space? "image"/"screen"` `shotId?` `label?` `clickCount? mouseButton? modifiers? holdMs?` | 后台点击；默认 x/y 为窗口物理像素；`space:"image"` 配 `shotId` 按 scale/裁剪换算；`space:"screen"` 用屏幕绝对坐标 |
 | `hover` / `mouseMove` | `hwnd x+y` 或 `elementId+snapshotId` | 后台移动（会把虚拟指针带动画移过去，不改真实鼠标） |
-| `drag` | `hwnd fromX/fromY/toX/toY`（或 `relative`） | 后台拖拽并播拖拽动画 |
+| `drag` | `hwnd fromX/fromY/toX/toY`；可选 `durationMs`（默认 360，范围 1–5000）、`steps`（默认 24，范围 1–240）、`relative`（坐标按窗口宽高 0–999 千分比）、`mouseButton`、`modifiers`、`snapshotId`；真实接管用 `useSystemInput:true`/`takeover:true` | 后台拖拽并播拖拽动画；服务端按 helper 的 drag schema 组装请求（固定带 `durationMs`+`steps`，不透传多余字段） |
 | `scroll` | `hwnd x+y deltaLinesX? deltaLinesY?` | 后台滚动：指针先滑到落点播滚动光圈，再经 `winnative bgscroll` 向目标窗口 PostMessage `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`（`deltaLinesY` 正数=向下滚）。**不切前台、不动真实鼠标**，前台不是目标窗口也不会闪；返回 `result.scroll:"background"`。
 | `type` / `typeText` | `hwnd text` | 文本输入（系统输入，短闪后还原） |
 | `key` / `pressKey` | `hwnd key modifiers?` | 按键（后台键盘消息，部分控件需先聚焦） |
