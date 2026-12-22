@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.1 - 2026-12-22
+
+### 拖拽修复与 helper 错误透出
+- 修复 `drag` 请求与 `dsh-cua-windows` 的 schema 不匹配：`lib/pure.mjs` 新增 `buildDragParams`，只发送 `appHandle/windowId/fromX/fromY/toX/toY/durationMs/steps` 及允许的可选项（`mouseButton/modifiers/snapshotId/useSystemInput`），不再透传 `relative/takeover/x/y` 等多余字段导致 helper 断开；`relative` 坐标按窗口宽高 0–999 千分比换算，`durationMs` 限制 1–5000、`steps` 限制 1–240，坐标必须为非负。
+- helper 断开时读取 `dsh-cua-windows.log` 尾部最近 5 秒的异常首行并附到错误信息里，不再只报“连接已断开”。
+- `references/actions.md` 补全 `drag` 参数说明；`tests/unit.mjs` 增加 `buildDragParams` 与 `findHelperFailureInLog` 用例。
+
 ## 1.4.0 - 2026-12-21
 
 ### 触发规则与操作边界
