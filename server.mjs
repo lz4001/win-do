@@ -111,6 +111,7 @@ class CuaHelper {
     this.closing = false;
     this.errTail = '';
     this.rpcChain = Promise.resolve();
+    this.children = new Set();
   }
 
   isReady() { return this.connected && !!this.sock && !this.sock.destroyed; }
@@ -129,6 +130,8 @@ class CuaHelper {
     this.closing = false;
     this.buf = '';
     this.connected = false;
+    // 上一次连接异常退出但进程未退出时先清掉，绝不让旧 helper 变成孤儿。
+    if (this.child && this.child.exitCode === null) { try { this.child.kill(); } catch {} }
     if (!fs.existsSync(CUA_EXE)) throw fail('unreachable', '缺少本地 dsh-cua-windows.exe，请重新复制 DSH 原生组件');
     const runtimeKey = crypto.createHash('sha256').update(fs.readFileSync(CUA_EXE)).digest('hex');
     const instanceId = crypto.randomBytes(16).toString('hex');
@@ -141,6 +144,7 @@ class CuaHelper {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    this.children.add(child);
     this.child = child;
     this.errTail = '';
     child.stderr.on('data', d => {
@@ -149,26 +153,33 @@ class CuaHelper {
     });
 
     // First readiness frame on stdout.
-    const first = await new Promise((resolve, reject) => {
-      let out = '';
-      const timer = setTimeout(() => reject(new Error('dsh-cua-windows helper 启动超时')), 30000);
-      const onData = d => {
-        out += d.toString('utf8');
-        const nl = out.indexOf('\n');
-        if (nl >= 0) {
+    let first;
+    try {
+      first = await new Promise((resolve, reject) => {
+        let out = '';
+        const timer = setTimeout(() => reject(new Error('dsh-cua-windows helper 启动超时')), 30000);
+        const onData = d => {
+          out += d.toString('utf8');
+          const nl = out.indexOf('\n');
+          if (nl >= 0) {
+            clearTimeout(timer);
+            child.stdout.off('data', onData);
+            try { resolve(JSON.parse(out.slice(0, nl))); } catch (e) { reject(e); }
+          }
+        };
+        child.stdout.on('data', onData);
+        child.once('exit', (code, sig) => {
           clearTimeout(timer);
-          child.stdout.off('data', onData);
-          try { resolve(JSON.parse(out.slice(0, nl))); } catch (e) { reject(e); }
-        }
-      };
-      child.stdout.on('data', onData);
-      child.once('exit', (code, sig) => {
-        clearTimeout(timer);
-        reject(new Error(`dsh-cua-windows helper 提前退出 (${code}, ${sig}): ${this.errTail.slice(-300)}`));
+          reject(new Error(`dsh-cua-windows helper 提前退出 (${code}, ${sig}): ${this.errTail.slice(-300)}`));
+        });
+        child.once('error', err => { clearTimeout(timer); reject(err); });
       });
-      child.once('error', err => { clearTimeout(timer); reject(err); });
-    });
+    } catch (e) {
+      try { if (child.exitCode === null) child.kill(); } catch {}
+      throw e;
+    }
     if (!first || first.type !== 'ready' || !first.endpoint) {
+      try { if (child.exitCode === null) child.kill(); } catch {}
       throw new Error('dsh-cua-windows helper 握手帧异常');
     }
     child.stdout.on('data', d => {
@@ -176,7 +187,10 @@ class CuaHelper {
       if (s) log('[cua-helper stdout]', s.slice(0, 200));
     });
     child.on('exit', (code, sig) => {
+      this.children.delete(child);
       log('[cua-helper exit]', code, sig);
+      // 旧 helper 迟到退出不能清掉新连接的状态或拒绝新请求。
+      if (this.child !== child) return;
       try { clearNativeCaches(); } catch {}
       this.connected = false;
       this.sock = null;
@@ -194,8 +208,13 @@ class CuaHelper {
     this.sock = sock;
     sock.on('error', err => log('[cua-helper sock error]', err.message));
     sock.on('close', () => {
+      if (this.sock !== sock) return;
       this.connected = false;
+      this.sock = null;
       try { clearNativeCaches(); } catch {}
+      const orphan = this.child;
+      this.child = null;
+      if (orphan && orphan.exitCode === null) { try { orphan.kill(); } catch {} }
       if (this.pending) {
         const p = this.pending;
         this.pending = null;
@@ -340,27 +359,30 @@ class CuaHelper {
   async close() {
     this.closing = true;
     const sock = this.sock;
-    const child = this.child;
+    const children = new Set(this.children);
+    if (this.child) children.add(this.child);
     this.sock = null;
     this.child = null;
     this.connected = false;
-    const waitClose = (emitter, ms) => new Promise(r => {
-      if (!emitter) return r();
-      let done = false;
-      const fin = () => { if (!done) { done = true; clearTimeout(t); r(); } };
-      const t = setTimeout(fin, ms);
-      try { emitter.once('close', fin); emitter.once('exit', fin); } catch { fin(); }
-    });
-    const exited = child ? waitClose(child, 400) : Promise.resolve();
     if (sock && !sock.destroyed) {
       try { sock.write('{"type":"close"}\n'); } catch {}
-      await new Promise(r => { const t = setTimeout(r, 400); try { sock.once('close', () => { clearTimeout(t); r(); }); } catch { clearTimeout(t); r(); } });
+      await new Promise(r => { const t = setTimeout(r, 300); try { sock.once('close', () => { clearTimeout(t); r(); }); } catch { clearTimeout(t); r(); } });
       try { sock.destroy(); } catch {}
     }
-    if (child) {
+    for (const child of children) {
       try { child.stdin.end(); } catch {}
-      await Promise.race([exited, new Promise(r => setTimeout(r, 450))]);
+    }
+    await Promise.all([...children].map(child => waitChildExit(child, 300)));
+    for (const child of children) {
       try { if (child.exitCode === null) child.kill(); } catch {}
+    }
+    await Promise.all([...children].map(child => waitChildExit(child, 500)));
+    for (const p of this.children) { if (p.exitCode === null) { try { p.kill(); } catch {} } }
+    if (this.pending) {
+      const p = this.pending;
+      this.pending = null;
+      clearTimeout(p.timer);
+      p.reject(new Error('dsh-cua-windows helper closing'));
     }
   }
 }
@@ -470,11 +492,17 @@ class CuaAnimator {
   async close() {
     const proc = this.proc;
     this.proc = null;
+    this.lastFocus = '';
     if (!proc) return;
-    try { await this.clear(); } catch {}
+    // 直接往现有进程写 clear，不能调用 this.clear()/request()——那会在 this.proc=null 后
+    // 通过 ensure() 重新 spawn 一个 animator 进程，导致 --stop 后残留窗口。
+    try {
+      if (proc.stdin && !proc.stdin.destroyed) proc.stdin.write(JSON.stringify({ id: ++this.seq, method: 'clear', owner: OWNER }) + '\n');
+    } catch {}
     try { proc.stdin.end(); } catch {}
-    if (proc.exitCode === null) await new Promise(r => { const t = setTimeout(r, 250); try { proc.once('exit', () => { clearTimeout(t); r(); }); } catch { clearTimeout(t); r(); } });
-    try { proc.kill(); } catch {}
+    await waitChildExit(proc, 250);
+    if (proc.exitCode === null) { try { proc.kill(); } catch {} }
+    await waitChildExit(proc, 400);
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.resolve(); }
     this.pending.clear();
   }
@@ -646,8 +674,9 @@ class VirtualCursor {
     if (!proc) return;
     try { proc.stdin.write(JSON.stringify({ op: 'quit' }) + '\n'); } catch {}
     try { proc.stdin.end(); } catch {}
-    if (proc.exitCode === null) await new Promise(r => { const t = setTimeout(r, 120); try { proc.once('exit', () => { clearTimeout(t); r(); }); } catch { clearTimeout(t); r(); } });
-    try { proc.kill(); } catch {}
+    await waitChildExit(proc, 200);
+    if (proc.exitCode === null) { try { proc.kill(); } catch {} }
+    await waitChildExit(proc, 400);
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false }); }
     this.pending.clear();
   }
@@ -800,12 +829,14 @@ class PreviewManager {
   }
 
   stopEntry(e) {
-    if (!e) return;
+    if (!e) return null;
     e.stopping = true;
     clearTimeout(e.timer);
-    try { e.proc.kill(); } catch {}
+    const proc = e.proc;
+    try { proc.kill(); } catch {}
     this.cleanupFiles(e);
     if (this.entry === e) this.entry = null;
+    return proc;
   }
 
   closeHwnd(hwnd) {
@@ -820,10 +851,12 @@ class PreviewManager {
     if (this.entry) this.stopEntry(this.entry);
   }
 
-  stopAll() {
-    if (this.entry) this.stopEntry(this.entry);
+  async stopAll() {
+    const procs = [];
+    if (this.entry) { const p = this.stopEntry(this.entry); if (p) procs.push(p); }
     this.closedHwnd = null;
     this.userClosedAll = false;
+    await Promise.all(procs.map(p => waitChildExit(p, 400)));
   }
 }
 
@@ -906,6 +939,15 @@ function fail(code, message) {
   const e = new Error(message || code);
   e.code = code;
   return e;
+}
+function waitChildExit(child, ms) {
+  return new Promise(r => {
+    if (!child || child.exitCode !== null) return r();
+    let done = false;
+    const fin = () => { if (done) return; done = true; clearTimeout(t); r(); };
+    const t = setTimeout(fin, ms);
+    try { child.once('exit', fin); } catch { fin(); }
+  });
 }
 // winnative 常驻管道（--serve）：避免每个动作都冷启动一个 .NET 进程（wait 轮询等高频路径收益最大）
 const NATIVE_SERVE = process.env.WIN_DO_NATIVE_SERVE !== '0';
@@ -1322,6 +1364,9 @@ async function windowCall(row, method, params, args = {}, pointerMethod = false)
   // 接管即亮：预览窗 + 钴蓝高光（后台模式另有虚拟指针基点中心），动作开始前就到位。
   presentTarget(row, { hideCursor: humanInput });
   const sysTouch = isSystemTouch(method, args);
+  // 真实接管/完全仿人类：动作后不把前台归还给旧窗口，否则连续 L1 操作下一步焦点又会丢；
+  // 普通后台/非接管模式保持原有“用完归还、尽量不打扰用户”的设计。
+  const restoreFocus = sysTouch && !humanInput;
   let prevFg = '';
   if (sysTouch) prevFg = await getForegroundHwnd();
   let result;
@@ -1347,11 +1392,51 @@ async function windowCall(row, method, params, args = {}, pointerMethod = false)
     });
   } catch (e) {
     guiBusy--;
-    if (sysTouch && prevFg) { await returnFocus(row, prevFg); armForegroundGuard(row, prevFg); }
+    if (restoreFocus && prevFg) { await returnFocus(row, prevFg); armForegroundGuard(row, prevFg); }
     throw e;
   }
   guiBusy--;
-  if (sysTouch && prevFg) { await returnFocus(row, prevFg); armForegroundGuard(row, prevFg); }
+  if (humanInput && (method === 'click' || method === 'drag')) {
+    try {
+      const postFg = await getForegroundHwnd();
+      const tgt = await targetIdentity(row);
+      const isExactTarget = async (fg) => {
+        if (!fg) return false;
+        if (String(fg) === String(row.windowId) || String(fg) === String(tgt.root)) return true;
+        const root = await rootOf(fg);
+        return !!(root && (String(root) === String(row.windowId) || String(root) === String(tgt.root)));
+      };
+      const beforeOk = await isExactTarget(prevFg);
+      const afterExact = await isExactTarget(postFg);
+      let afterDialog = false;
+      // 只在“前台确实从旧窗口切换到了同进程的新顶层窗口”时算 FL 弹窗已弹出；
+      // 不能仅凭同 pid 就把另一个 Edge/FL 兄弟窗口仍在最前误判成激活成功。
+      if (!afterExact && postFg && String(postFg) !== String(prevFg)) {
+        const pid = await pidOfHwnd(postFg);
+        afterDialog = !!(pid && tgt.pid && pid === tgt.pid);
+      }
+      const afterOk = afterExact || afterDialog;
+      const hasFgChanged = result && typeof result === 'object' && Object.prototype.hasOwnProperty.call(result, 'foregroundChanged');
+      const fgChanged = hasFgChanged ? result.foregroundChanged : undefined;
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        result.verification = { targetActiveBefore: beforeOk, targetActiveAfter: afterOk, foregroundChanged: hasFgChanged ? fgChanged : undefined };
+      }
+      if (!beforeOk && !afterOk) {
+        if (fgChanged === null) {
+          throw fail('input_ineffective',
+            `真实${method === 'drag' ? '拖拽' : '点击'}未生效：动作前后目标窗口都不是前台（当前前台 hwnd=${postFg || '未知'}，目标 hwnd=${row.windowId}），helper 返回 foregroundChanged:null。` +
+            '请先手动点一下目标窗口把焦点切过去；若 activate 报 FOREGROUND_DENIED，可直接请用户切前台后再重试。');
+        }
+        if (result && typeof result === 'object') {
+          result.warning = '真实输入已发送，但动作前后目标窗口都不是前台，操作可能没有落到目标窗口；必要时先手动/activate 切前台再重试。';
+        }
+      }
+    } catch (e) {
+      if (restoreFocus && prevFg) { await returnFocus(row, prevFg); armForegroundGuard(row, prevFg); }
+      throw e;
+    }
+  }
+  if (restoreFocus && prevFg) { await returnFocus(row, prevFg); armForegroundGuard(row, prevFg); }
   return result;
 }
 
@@ -1522,85 +1607,98 @@ async function handleActionInner(args) {
       const maxWidth = Number(args.maxWidth) > 0 ? Math.trunc(Number(args.maxWidth)) : 0;
       const maxEdge = Number(args.maxEdge) > 0 ? Math.trunc(Number(args.maxEdge)) : 0;
       const ts = Date.now();
-      if (args.fullScreen) {
-        const file = path.join(SHOT_DIR, `${ts}-screen.png`);
-        const cap = await nativeCall(['screencap', file, maxWidth, maxEdge]);
-        if (!cap.ok) throw fail(cap.code || 'action_failed', cap.error || 'screen capture failed');
-        const shotId = path.basename(file, '.png');
-        const srcW = cap.sourceWidth || cap.width, srcH = cap.sourceHeight || cap.height;
-        const entry = { ts, path: file, width: cap.width, height: cap.height, scale: cap.scale || (cap.width / Math.max(1, srcW)), windowId: '', bounds: null, originX: cap.originX || 0, originY: cap.originY || 0 };
-        storeLimited(shotStore, shotId, entry);
-        return {
-          ok: true, shotId, path: file, width: cap.width, height: cap.height,
-          imageSize: { width: cap.width, height: cap.height }, scale: entry.scale,
-          screenRect: { x: cap.originX || 0, y: cap.originY || 0, width: srcW, height: srcH },
-          bounds: entry.screenRect, fullScreen: true, coordinateSpace: 'screen-pixels',
-          maxWidth: maxWidth || undefined, maxEdge: maxEdge || undefined,
-        };
+      const fullScreen = !!args.fullScreen;
+      if (args.region !== undefined && args.region !== null) {
+        const okRegion = Array.isArray(args.region) && args.region.length === 4
+          && args.region.every(v => Number.isFinite(Number(v)))
+          && Number(args.region[2]) > 0 && Number(args.region[3]) > 0;
+        if (!okRegion) throw fail('invalid_argument', 'region 必须是 [x, y, width, height] 四个数字，且 width/height > 0');
       }
-      const row = await rowCache();
-      const rawFile = path.join(SHOT_DIR, `${ts}-${row.windowId}.png`);
-      let res;
-      try {
-        res = await windowCall(row, 'screenshot', buildScreenshotParams(row));
-        const b64 = res.data || '';
-        if (!b64) throw new Error('empty window capture');
-        fs.writeFileSync(rawFile, Buffer.from(b64, 'base64'));
-      } catch (capErr) {
-        // Isolated desktop (non-active Windows desktop): DSH capture has no usable frame,
-        // fall back to PrintWindow via the native helper running on that desktop.
-        if (!process.env.WIN_DO_SANDBOX) throw capErr;
-        const pc = await nativeCall(['printshot', String(row.hwnd), rawFile, '0', '0']);
-        if (!pc.ok) throw capErr;
-        res = { pixelWidth: pc.sourceWidth, pixelHeight: pc.sourceHeight, bounds: row.bounds, windowId: row.windowId };
+      const baseName = fullScreen ? 'screen' : null;
+      let rawFile, bounds, srcW, srcH, captureWidth, captureHeight, row = null, res = null;
+      if (fullScreen) {
+        rawFile = path.join(SHOT_DIR, `${ts}-${baseName}.png`);
+        // 原图抓取，不在这里缩边：先裁剪再缩放才能保证 region+maxWidth 尺寸正确。
+        const cap = await nativeCall(['screencap', rawFile, '0', '0']);
+        if (!cap.ok) throw fail(cap.code || 'action_failed', cap.error || 'screen capture failed');
+        captureWidth = cap.width; captureHeight = cap.height;
+        srcW = cap.sourceWidth || cap.width; srcH = cap.sourceHeight || cap.height;
+        bounds = { x: cap.originX || 0, y: cap.originY || 0, width: srcW, height: srcH };
+      } else {
+        row = await rowCache();
+        rawFile = path.join(SHOT_DIR, `${ts}-${row.windowId}.png`);
+        try {
+          res = await windowCall(row, 'screenshot', buildScreenshotParams(row));
+          const b64 = res.data || '';
+          if (!b64) throw new Error('empty window capture');
+          fs.writeFileSync(rawFile, Buffer.from(b64, 'base64'));
+        } catch (capErr) {
+          // Isolated desktop (non-active Windows desktop): DSH capture has no usable frame,
+          // fall back to PrintWindow via the native helper running on that desktop.
+          if (!process.env.WIN_DO_SANDBOX) throw capErr;
+          const pc = await nativeCall(['printshot', String(row.hwnd), rawFile, '0', '0']);
+          if (!pc.ok) throw capErr;
+          res = { pixelWidth: pc.sourceWidth, pixelHeight: pc.sourceHeight, bounds: row.bounds, windowId: row.windowId };
+        }
+        bounds = res.bounds || row.bounds || { x: 0, y: 0, width: res.pixelWidth, height: res.pixelHeight };
+        srcW = res.pixelWidth; srcH = res.pixelHeight;
+        captureWidth = res.pixelWidth; captureHeight = res.pixelHeight;
       }
       let finalFile = rawFile;
-      const bounds = res.bounds || row.bounds || { x: 0, y: 0, width: res.pixelWidth, height: res.pixelHeight };
-      let srcW = res.pixelWidth, srcH = res.pixelHeight;
       let scale = 1, originX = 0, originY = 0, regionApplied = null;
       let imgInfo = null;
       const wantRegion = Array.isArray(args.region) && args.region.length === 4;
       if (wantRegion || maxWidth || maxEdge) {
         let cx = 0, cy = 0, cw = srcW, ch = srcH;
-        if (wantRegion) {
-          const [rx, ry, rw, rh] = args.region.map(Number);
-          cx = Math.max(0, Math.round(rx - bounds.x));
-          cy = Math.max(0, Math.round(ry - bounds.y));
-          cw = Math.max(1, Math.round(rw));
-          ch = Math.max(1, Math.round(rh));
-          if (cx + cw > srcW) cw = Math.max(1, srcW - cx);
-          if (cy + ch > srcH) ch = Math.max(1, srcH - cy);
-          regionApplied = [bounds.x + cx, bounds.y + cy, cw, ch];
+        try {
+          if (wantRegion) {
+            const [rx, ry, rw, rh] = args.region.map(Number);
+            cx = Math.max(0, Math.round(rx - bounds.x));
+            cy = Math.max(0, Math.round(ry - bounds.y));
+            if (cx >= srcW || cy >= srcH) throw fail('invalid_argument', `region 不在截图范围内（x=${rx},y=${ry} 超出 ${srcW}x${srcH}）`);
+            cw = Math.min(Math.max(1, Math.round(rw)), srcW - cx);
+            ch = Math.min(Math.max(1, Math.round(rh)), srcH - cy);
+            regionApplied = [bounds.x + cx, bounds.y + cy, cw, ch];
+          }
+          finalFile = path.join(SHOT_DIR, `${ts}-${fullScreen ? baseName : row.windowId}-edit.png`);
+          imgInfo = await nativeCall(['img', rawFile, finalFile, cx, cy, cw, ch, maxWidth, maxEdge]);
+          if (!imgInfo.ok) throw fail(imgInfo.code || 'action_failed', imgInfo.error || 'image processing failed');
+          srcW = cw; srcH = ch; scale = imgInfo.scale || 1; originX = cx; originY = cy;
+          try { fs.unlinkSync(rawFile); } catch {}
+        } catch (cropErr) {
+          try { fs.unlinkSync(rawFile); } catch {}
+          if (finalFile && finalFile !== rawFile) { try { fs.unlinkSync(finalFile); } catch {} }
+          throw cropErr;
         }
-        finalFile = path.join(SHOT_DIR, `${ts}-${row.windowId}-edit.png`);
-        imgInfo = await nativeCall(['img', rawFile, finalFile, cx, cy, cw, ch, maxWidth, maxEdge]);
-        if (!imgInfo.ok) throw fail(imgInfo.code || 'action_failed', imgInfo.error || 'image processing failed');
-        srcW = cw; srcH = ch; scale = imgInfo.scale || 1; originX = cx; originY = cy;
-        try { fs.unlinkSync(rawFile); } catch {}
       }
       // img 已用 System.Drawing 读出新尺寸，直接用返回值，不再读整个 PNG 解析文件头
       const finalSize = finalFile === rawFile
-        ? { width: res.pixelWidth, height: res.pixelHeight }
+        ? { width: captureWidth, height: captureHeight }
         : { width: imgInfo.width, height: imgInfo.height };
       const shotId = path.basename(finalFile, '.png');
       const screenRect = { x: bounds.x + originX, y: bounds.y + originY, width: srcW, height: srcH };
-      const entry = { ts, path: finalFile, width: finalSize.width, height: finalSize.height, scale, windowId: String(row.windowId), bounds, originX, originY };
+      const entry = { ts, path: finalFile, width: finalSize.width, height: finalSize.height, scale, windowId: fullScreen ? '' : String(row.windowId), bounds, originX, originY };
       storeLimited(shotStore, shotId, entry);
-      if (process.env.WIN_DO_SANDBOX) {
+      if (process.env.WIN_DO_SANDBOX && !fullScreen) {
         try {
           fs.writeFileSync(path.join(STATE_DIR, 'sandbox_last.json'), JSON.stringify({ shotPath: finalFile, hwnd: String(row.hwnd), title: row.title || row.app || '', ts }));
           fs.appendFileSync(path.join(STATE_DIR, 'sandbox_shots.txt'), finalFile + '\n');
         } catch {}
       }
-      return {
+      const out = {
         ok: true, shotId, path: finalFile, width: finalSize.width, height: finalSize.height,
         imageSize: { width: finalSize.width, height: finalSize.height }, scale,
-        screenRect, bounds, windowId: res.windowId || row.windowId,
-        coordinateSpace: 'window-pixels',
+        screenRect, bounds,
+        coordinateSpace: fullScreen ? 'screen-pixels' : 'window-pixels',
         regionApplied: regionApplied || undefined,
         maxWidth: maxWidth || undefined, maxEdge: maxEdge || undefined,
-        identity: { hwnd: String(row.hwnd), title: row.title, app: row.app, exe: row.exe },
       };
+      if (fullScreen) out.fullScreen = true;
+      else {
+        out.windowId = res.windowId || row.windowId;
+        out.identity = { hwnd: String(row.hwnd), title: row.title, app: row.app, exe: row.exe };
+      }
+      return out;
     }
     case 'click': {
       const row = await rowCache();
@@ -1705,11 +1803,27 @@ async function handleActionInner(args) {
     case 'activate': {
       const row = await rowCache();
       const prevFg = await getForegroundHwnd();
-      const res = await helper.call('activate', { appHandle: row.appHandle });
-      const w = (res && res.windowId) || row.windowId;
+      const human = args.takeover === true || args.useSystemInput === true;
+      let res;
+      try {
+        res = await helper.call('activate', { appHandle: row.appHandle });
+      } catch (e) {
+        const raw = String((e && e.message) || e);
+        if ((e && e.code === 'FOREGROUND_DENIED') || /FOREGROUND_DENIED|refused foreground|foreground access/i.test(raw)) {
+          const name = row.title || row.app || row.hwnd;
+          throw fail('FOREGROUND_DENIED',
+            `Windows 拒绝把「${name}」切到前台（FOREGROUND_DENIED）：这是系统前台锁限制，通常是因为你正在使用其他窗口。` +
+            '请先手动点一下目标窗口（或任务栏图标）再重试；已授权真键鼠时，也可在目标可见位置用 click takeover:true 把焦点带过去。' +
+            `原始错误：${raw}`);
+        }
+        throw e;
+      }
       presentTarget(row);
-      await returnFocus(row, prevFg); // hand the foreground back to the user
-      armForegroundGuard(row, prevFg);
+      // 真实接管模式下保持目标前台，避免下一步 L1 操作焦点丢失；普通模式仍把前台还给用户。
+      if (!human) {
+        await returnFocus(row, prevFg);
+        armForegroundGuard(row, prevFg);
+      }
       return { ok: true, result: res };
     }
     case 'show': {
@@ -1717,10 +1831,12 @@ async function handleActionInner(args) {
       const prevFg = await getForegroundHwnd();
       const p = { appHandle: row.appHandle, windowId: row.windowId };
       const res = await helper.call('show', p);
-      const w = (res && res.windowId) || row.windowId;
       presentTarget(row);
-      await returnFocus(row, prevFg); // show must not steal focus
-      armForegroundGuard(row, prevFg);
+      const human = args.takeover === true || args.useSystemInput === true;
+      if (!human) {
+        await returnFocus(row, prevFg); // show must not steal focus
+        armForegroundGuard(row, prevFg);
+      }
       return { ok: true, result: res };
     }
     case 'launch': {
@@ -1743,8 +1859,9 @@ async function handleActionInner(args) {
       const prevFgLaunch = await getForegroundHwnd();
       const got = await helper.call('getApp', { selector });
       const res = await helper.call('launchApp', { appHandle: got.appHandle });
-      // 拉起应用后如果新窗口把前台抢了，还回用户原来的窗口
-      if (prevFgLaunch) {
+      // 拉起应用后如果新窗口把前台抢了，还回用户原来的窗口；真实接管模式下保留新窗口前台。
+      const humanLaunch = args.takeover === true || args.useSystemInput === true;
+      if (prevFgLaunch && !humanLaunch) {
         try {
           const cur = await getForegroundHwnd();
           if (cur && cur !== prevFgLaunch) {
@@ -1822,8 +1939,11 @@ async function handleActionInner(args) {
         throw e;
       } finally {
         guiBusy--;
-        await returnFocus(row, outerFg);
-        armForegroundGuard(row, outerFg);
+        const humanOpen = args.takeover === true || args.useSystemInput === true;
+        if (!humanOpen) {
+          await returnFocus(row, outerFg);
+          armForegroundGuard(row, outerFg);
+        }
       }
       return { ok: true, windowId: row.windowId, title: row.title, url, newTab, reusedTab: !newTab };
     }
@@ -2014,7 +2134,7 @@ async function handleActionInner(args) {
       // Focus indicator for non-wscall executors (e.g. local CDP browser workflows):
       // keep the same single-window cobalt border + preview as normal window actions.
       if (args.off) {
-        try { previews.stopAll(); } catch {}
+        try { await previews.stopAll(); } catch {}
         releaseTarget();
         return { ok: true, off: true, previews: previews.activeHwnds() };
       }
@@ -2126,24 +2246,31 @@ async function handleAction(args) {
 // ---------------------------------------------------------------------------
 let server = null;
 let shuttingDown = false;
+let shutdownPromise = null;
 const startedAt = Date.now();
 
-async function shutdown(reason) {
-  if (shuttingDown) return;
+function shutdown(reason, opts = {}) {
+  if (shutdownPromise) return shutdownPromise;
   shuttingDown = true;
-  log('[shutdown]', reason || '');
-  try { stopFgGuard(); } catch {}
-  try { if (activeBeat) { clearInterval(activeBeat); activeBeat = null; } activeRow = null; } catch {}
-  try { if (winenumPipe) winenumPipe.kill(); winenumPipe = null; } catch {}
-  try { if (nativePipe) { nativePipe.kill(); nativePipe = null; } } catch {}
-  try { previews.stopAll(); } catch {}
-  try { await cursor.close(); } catch {}
-  try { await animator.close(); } catch {}
-  try { await helper.close(); } catch {}
-  try { server && server.close(); } catch {}
-  try { fs.unlinkSync(PID_FILE); } catch {}
-  try { flushLog(); } catch {}
-  setTimeout(() => process.exit(0), 50);
+  shutdownPromise = (async () => {
+    log('[shutdown]', reason || '');
+    try { stopFgGuard(); } catch {}
+    try { if (activeBeat) { clearInterval(activeBeat); activeBeat = null; } activeRow = null; } catch {}
+    const pipes = [];
+    if (winenumPipe) pipes.push(winenumPipe); winenumPipe = null;
+    if (nativePipe) pipes.push(nativePipe); nativePipe = null;
+    for (const p of pipes) { try { p.kill(); } catch {} }
+    await Promise.all(pipes.map(p => waitChildExit(p, 300)));
+    try { await previews.stopAll(); } catch {}
+    try { await cursor.close(); } catch {}
+    try { await animator.close(); } catch {}
+    try { await helper.close(); } catch {}
+    try { server && server.close(); } catch {}
+    try { fs.unlinkSync(PID_FILE); } catch {}
+    try { flushLog(); } catch {}
+    if (!opts.deferExit) setTimeout(() => process.exit(0), 10);
+  })();
+  return shutdownPromise;
 }
 
 let chain = Promise.resolve();
@@ -2189,7 +2316,19 @@ function startServer() {
         enqueue(async () => {
           try {
             if (req.action === 'stop') {
-              conn.write(JSON.stringify({ ok: true, stopped: true }) + '\n', () => shutdown('stop action'));
+              // 先把 helper/animator/cursor/预览窗全部收干净并等待退出，再回复调用方；
+              // 否则 wscall --stop 返回时子进程还在收尾，调用方立刻查进程会看到残留。
+              await shutdown('stop action', { deferExit: true });
+              try {
+                await new Promise(resolve => {
+                  let done = false;
+                  const fin = () => { if (done) return; done = true; clearTimeout(t); resolve(); };
+                  const t = setTimeout(fin, 500);
+                  t.unref?.();
+                  try { conn.write(JSON.stringify({ ok: true, stopped: true }) + '\n', fin); } catch { fin(); }
+                });
+              } catch {}
+              process.exit(0);
               return;
             }
             let resp;

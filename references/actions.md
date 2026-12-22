@@ -7,11 +7,11 @@
 | `windows` | `visibleOnly? app? title? kind? includeFakeBrowser?` | 列窗口：hwnd/windowId/app/title/pid/exe/kind/bounds/isOnScreen/minimized/foreground。`kind`：`browser`（真浏览器）/`pwa`（Edge·Chrome 应用模式网页应用）/`webview`（WebView2 宿主）/`app`（其它）。`app` 命中 edge/chrome/browser 时**默认剔除 pwa+webview**，被剔除的放在 `skipped[]`；一个都不剩还带 `hint`。`kind:"browser"` 可直接筛；`includeFakeBrowser:true` 才把组件窗口一起返回 |
 | `monitors` | — | 显示器 bounds/workingArea/primary/deviceName |
 | `snapshot` | `hwnd maxElements? maxDepth? interactableOnly? find? root? depth? sinceSnapId?` | 窗口 UIA 树；返回 `snapId`/`snapshotId`/`tree`/`elements[{label,elementId,controlType,name,automationId}]`/`count`；`sinceSnapId` 返回 diff；`find` 正则过滤；`root` 子树；`interactableOnly:true` 只留带 patterns 节点 |
-| `screenshot` | `hwnd` 或 `fullScreen:true`；`region? [x,y,w,h] maxWidth? maxEdge?` | 存 `%LOCALAPPDATA%\win-do\shots\`；返回 `shotId/path/width/height/imageSize/scale/screenRect/bounds/regionApplied`；`scale`≈图像像素÷窗口物理像素；`space:"image"`+`shotId` 自动换算 |
-| `click` | `hwnd elementId+snapshotId` 或 `hwnd x+y`；`space? "image"/"screen"` `shotId?` `relative?` `label?` `clickCount?`（1|2）`mouseButton?` `modifiers?` `holdMs?` | 后台点击；默认 x/y 为窗口物理像素，`relative:true` 按窗口宽高 0–999 千分比换算；`space:"image"` 配 `shotId` 按 scale/裁剪换算；`space:"screen"` 用屏幕绝对坐标。真实接管加 `takeover:true`/`useSystemInput:true`（服务端按 helper click schema 严格组装，不把 `relative/takeover` 等字段传给 helper） |
+| `screenshot` | `hwnd` 或 `fullScreen:true`；`region? [x,y,w,h] maxWidth? maxEdge?` | 存 `%LOCALAPPDATA%\win-do\shots\`；返回 `shotId/path/width/height/imageSize/scale/screenRect/bounds/regionApplied`；`scale`≈图像像素÷源区域物理像素；`space:"image"`+`shotId` 自动换算。`region` 坐标与 `bounds` 同一坐标系（窗口截图=窗口物理像素；`fullScreen:true`=虚拟屏幕绝对坐标），支持与 `fullScreen:true` 同时使用（先裁 region 再按 `maxWidth/maxEdge` 缩放）；`region` 非法或完全在范围外返回 `invalid_argument`，不再静默忽略 |
+| `click` | `hwnd elementId+snapshotId` 或 `hwnd x+y`；`space? "image"/"screen"` `shotId?` `relative?` `label?` `clickCount?`（1|2）`mouseButton?` `modifiers?` `holdMs?` | 后台点击；默认 x/y 为窗口物理像素，`relative:true` 按窗口宽高 0–999 千分比换算；`space:"image"` 配 `shotId` 按 scale/裁剪换算；`space:"screen"` 用屏幕绝对坐标。真实接管加 `takeover:true`/`useSystemInput:true`（服务端按 helper click schema 严格组装，不把 `relative/takeover` 等字段传给 helper）。**注意：FL Studio 等自绘 UI 不认后台消息，`ok:true` 不代表生效，需先用 `takeover:true` 真实点击并截图确认；真实点击后若前后台都不是目标窗口且 helper 返回 `foregroundChanged:null`，会返回 `ok:false, code:"input_ineffective"`** |
 | `hover` / `mouseMove` | `hwnd x+y` 或 `elementId+snapshotId`；`relative?`；真实接管 `takeover:true`/`useSystemInput:true` | 默认后台移动（会把虚拟指针带动画移过去，不改真实鼠标）；`relative:true` 按 0–999 换算；真实接管时 helper 用系统鼠标移动真实光标，不播虚拟指针动画 |
 | `drag` | `hwnd fromX/fromY/toX/toY`；可选 `durationMs`（默认 360，范围 1–5000）、`steps`（默认 24，范围 1–240）、`relative`（坐标按窗口宽高 0–999 千分比）、`mouseButton`、`modifiers`、`snapshotId`；真实接管用 `useSystemInput:true`/`takeover:true` | 后台拖拽并播拖拽动画；服务端按 helper 的 drag schema 组装请求（固定带 `durationMs`+`steps`，不透传多余字段；`modifiers` 自动转小写并校验枚举） |
-| `scroll` | `hwnd x+y deltaLinesX? deltaLinesY?`；`relative?`；真实接管 `takeover:true`/`useSystemInput:true` | 默认后台滚动：指针先滑到落点播滚动光圈，再经 `winnative bgscroll` 向目标窗口 PostMessage `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`（`deltaLinesY` 正数=向下滚）。**不切前台、不动真实鼠标**，返回 `result.scroll:"background"`。真实接管时改走 `winnative realwheel`：把真实光标移到落点并发送系统滚轮事件，返回 `result.scroll:"system"` |
+| `scroll` | `hwnd x+y deltaLinesX? deltaLinesY?`；`relative?`；真实接管 `takeover:true`/`useSystemInput:true` | 默认后台滚动：指针先滑到落点播滚动光圈，再经 `winnative bgscroll` 向目标窗口 PostMessage `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`（`deltaLinesY` 正数=向下滚）。**不切前台、不动真实鼠标**，返回 `result.scroll:"background"`。**`ok:true` 只表示消息已投递，不保证界面真的滚动**：FL Studio 等自绘控件通常不响应 `WM_MOUSEWHEEL`，后台 scroll 往往无效；对这类 UI 改用 `takeover:true` 走 `winnative realwheel`（真实光标移动+系统滚轮），并截图前后对比验证。`realwheel` 返回 `result.scroll:"system"` |
 | `type` / `typeText` | `hwnd text` | 文本输入（系统输入，短闪后还原） |
 | `key` / `pressKey` | `hwnd key modifiers?` | 按键（后台键盘消息，部分控件需先聚焦）；真实接管带 `takeover:true` 时自动转 `useSystemInput:true` |
 | `paste` | `hwnd text format?`（text|html）；可选 `maxClipboardBytes? pasteReadTimeoutMs? maxElements? maxDepth?` | 粘贴（系统输入）。helper 的 paste schema 把 `maxClipboardBytes/pasteReadTimeoutMs/maxElements/maxDepth` 列为必填，服务端自动补默认值（1MB / 3000ms / 2000 / 25）再发，不再因缺字段被 helper 断开 |
@@ -25,7 +25,7 @@
 | `window` | `op: min|rest|max|move|resize|topmost|get`；`x? y? width? height? topmost?` | Win32 窗口后台控制（不激活）；返回 bounds/visible/minimized/maximized/topmost |
 | `mouse` | `direction: down|up` `mouseButton: left|right|middle` `takeover:true` | 仅 L1：需 `policy=full` + `takeoverAllowed` + `mouseInjectAllowed` + 显式 `takeover:true` |
 | `handoff` | `op: hold|release|status`；`ttlMs? owner?` | 会话租约（1000–3600000ms，默认 600000）；`status` 返回剩余时长 |
-| `show` / `activate` | `hwnd` | 还原窗口 / 显式切前台（确认必要且用户允许时用）；动作结束后自动把前台归还给调用前的前台窗口（见「前台归还」） |
+| `show` / `activate` | `hwnd`；真实接管可加 `takeover:true` | 还原窗口 / 显式切前台（确认必要且用户允许时用）；普通模式动作结束后自动把前台归还给调用前的前台窗口（见「前台归还」）；`takeover:true` 时保持目标前台不归还。`activate` 被 Windows 前台锁拒绝时返回 `code:"FOREGROUND_DENIED"` 的中文说明（提示先手动点一下目标窗口/任务栏，或授权真键鼠后用真实点击带焦点），不再只有英文原始错误 |
 | `openUrl` | `hwnd` **或** `app? title? kind?` 选择器；`url`；`newTab?` | 在指定浏览器窗口内打开 URL（Ctrl+L→输入→回车，只作用该 hwnd）；当前标签是空白"新标签页"时直接复用该标签，否则 Ctrl+T 新开；`newTab:false` 强制在当前标签打开；失败时自动 Ctrl+W 回滚刚开的空标签并归还前台；禁止 `Start-Process msedge <url>`。**免 hwnd 选择器**：不传 hwnd 而传 `app`/`title`/`kind`（如 `{"action":"openUrl","app":"msedge","kind":"browser","url":"…"}`）时直接按 `windows` 同一套规则匹配窗口，多个匹配取 前台→可见→首个；一个都没匹配到返回 `ok:false, code:"window_unavailable"` 并附 `windows[]` 可见窗口列表（从里面选 hwnd 重试）。返回含 `windowId/title/url/newTab/reusedTab` |
 | `preview` | `hwnd? on? off?` | 单窗 AI 预览：`{"hwnd":"…"}` 切目标，`{"on":true}` 重开当前，`{"off":true}` 全关 |
 | `highlight` | `hwnd` 或 `off:true` | 非 wscall 执行器（本地 CDP 脚本）用的焦点高光入口；同步唯一高亮与预览；`--no-highlight` 可关 |
@@ -38,9 +38,10 @@
 
 1. 常态不减速：普通点击走后台路径，不强制每步截图；只有动态浮层或结果未出现时才轻量确认一次。
 2. 同一坐标/同一后台点击最多 1 次；浮层被关或没变化立即换策略。
-3. 兜底最多两步：① 键盘（Tab/方向键/Enter 或直接改 URL/搜关键词）→ ② 短闪前台的系统输入（`typeText`/`pressKey`）并自动还原；选完立刻确认。`scroll` 走后台消息，不需要也不允许闪前台。
+3. 兜底最多两步：① 键盘（Tab/方向键/Enter 或直接改 URL/搜关键词）→ ② 短闪前台的系统输入（`typeText`/`pressKey`）并自动还原；选完立刻确认。`scroll` 普通模式走后台消息，不需要闪前台；若确认目标为自绘 UI（FL Studio 等）后台滚轮无效且用户已授权真键鼠，改带 `takeover:true` 走真实系统滚轮并截图验证。
 4. 失败先 Esc/返回恢复页面；成功且可复用的多步流程写成配方，失败只提炼根因不写配方。
 5. 选品/表单优先用可验证字段直接缩小范围，不要在不生效的筛选项上反复点击；确认筛选未生效就换关键词/排序/手选。
+6. **自绘 UI（FL Studio / 游戏 / 部分音视频软件）**：后台 `click`/`scroll` 只发窗口消息，返回 `ok:true` 也可能完全不生效；后台点击同一位置最多试一次，没变化就改 `takeover:true` 真实点击/真实滚轮，并用截图验证。FL Studio 的“添加”菜单、插件选择器“插件列表”、右键菜单等常是**独立顶层窗口**，有各自的 hwnd：主窗口截图里看不到或点了没反应时，先执行 `windows` 列出新出现的窗口，再用弹窗自己的 hwnd `screenshot`/`click`/操作；关闭弹窗后用 `windows` 确认。
 
 ## 虚拟指针与接管高光（presentTarget）
 
@@ -59,21 +60,23 @@
   1. 用户明确说“用我的键盘操作 / 接管我的键鼠 / 直接用真键鼠”等：本任务授权 L1 真实输入，不再受“后台优先”限制。交互动作带 `takeover:true`（服务端自动映射为 helper 的 `useSystemInput:true`；`scroll` 映射为 `realwheel`；`mouse down/up` 仍走 `mouse` 动作并需 `takeover:true`）。`sequence` 顶层与 `openUrl` 会把 `takeover:true`/`useSystemInput` 下发给每个子步骤，不允许某一步悄悄降级。
   2. 用户在此基础上再明确说“完全仿人类 / 强制真实点击模拟 / 最优先真实输入 / 不要后台消息或虚拟指针”等：进入强制的“完全仿人类”模式。所有交互动作只走真实系统鼠标/键盘/滚轮：`click`/`hover`/`drag` 走 helper 系统输入，`scroll` 走 `winnative realwheel`，`typeText`/`paste` 保持系统输入，`pressKey`/`sendKeyEvent` 带 `useSystemInput:true`；凡坐标可点的场景不用 `invoke`/`setValue` 替代真实点击/键入。
 - **不播虚拟指针**：`windowCall` 检测到 `takeover:true` 或 `useSystemInput:true` 时跳过 `prepare`+虚拟指针动画并隐藏虚拟指针，真实光标由系统输入接管；高亮边框与预览窗仍随焦点/目标窗口保持一致。
+- **接管期间不归还前台**：真实接管/完全仿人类模式下，`click`/`drag`/`hover`/`pressKey`/`sendKeyEvent`/`typeText`/`paste` 等系统输入动作结束后**不再把前台还给原窗口**，`openUrl`/`activate`/`show`/`launch` 带 `takeover:true` 时同样保持目标窗口在前台。这样连续多步真实操作焦点不会第一步后被还原、下一步又打进旧窗口；普通（非接管）模式仍按下节「前台归还」执行。
+- **真实点击有效性校验**：`click`/`drag` 带 `takeover:true` 时会在动作前后检查目标窗口/同进程弹窗是否处于前台，返回 `result.verification`。若动作前后都不是目标 app 且 helper 返回 `foregroundChanged:null`，直接返回 `ok:false, code:"input_ineffective"`（不再假报成功）；其他“前后台都不对”但缺该字段的情况附 `warning` 提示。遇到 `input_ineffective` 或 `FOREGROUND_DENIED`：先请用户手动点一下目标窗口，再把目标切前台后重试；不要反复盲点。
 - **策略门与失败语义**：L1 需要 `%LOCALAPPDATA%\win-do\policy.json` 为 `policy:"full"` + `takeoverAllowed:true`，`mouse` 另需 `mouseInjectAllowed:true`（键盘注入相关如启用 `keyInjectAllowed` 同样要开），且请求显式带 `takeover:true`。门禁未放行时停下说明并请用户确认，不得绕过策略门，也不得静默降级回后台消息或虚拟指针。
 - **隔离桌面不适用**：隔离桌面模式仍只用后台消息/虚拟指针/窗口级截图，不启用真实键鼠或“完全仿人类”；用户要求完全仿人类时不要开隔离桌面，直接在当前真实桌面操作。
 
 ## 前台归还（foreground return）
 
-标准：**谁抢走的不重要，动作结束必须把前台还给「操作前用户正在用的那个窗口」**（`prevFg`）。
+标准：**谁抢走的不重要，动作结束必须把前台还给「操作前用户正在用的那个窗口」**（`prevFg`）。**例外：真实接管/完全仿人类（请求带 `takeover:true`/`useSystemInput:true`）不归还前台，保持目标窗口焦点用于连续操作；`openUrl`/`activate`/`show`/`launch` 也需带 `takeover:true` 才保持前台。**
 
-- 每个系统输入类动作（`typeText`/`paste`/`pressKey`/`click`/`drag`/`invoke`/`setValue`、`openUrl`、`show`/`activate`、`launch`）开始前记下当时的前台窗口 `prevFg`。`scroll` 已走后台 `bgscroll` 消息，不触碰前台，无需记录与归还。
+- 普通（非接管）模式下，每个系统输入类动作（`typeText`/`paste`/`pressKey`/`click`/`drag`/`invoke`/`setValue`、`openUrl`、`show`/`activate`、`launch`）开始前记下当时的前台窗口 `prevFg`。`scroll` 后台 `bgscroll` 不触碰前台，无需记录与归还；`takeover:true` 的真实接管动作不归还（见上节）。
 - 动作结束后 `returnFocus`：当前前台还是 `prevFg` → 完事；当前前台属于「我们的」——目标窗口树、同 pid 的兄弟窗口、或预览窗 → `SetForegroundWindow(prevFg)` 重试最多 5 次（每次 70ms）并逐次确认；当前前台跟目标完全不沾边 → 认为用户自己切走了，不动。
 - **延迟守卫**：动作返回后 4.2 秒内每 130ms 看一眼；新标签页开始加载、刷新、浏览器自己 Activate 这类「晚几百毫秒才抢前台」的情况也会再还一次（守卫只看目标窗口树/预览窗，不碰同 pid 的其它窗口）。动作正在执行时（`guiBusy`）守卫不插手。
 - 用户自己切到别的窗口（前台不是目标窗口）永远不动，不会把用户的选择抢回来。
 
 ## 事件等待与失败码
 
-- 拒绝码：`invalid_argument` `policy_denied` `takeover_unavailable` `mouse_inject_unavailable` `app_launch_denied` `stale_snapshot` `stale_screenshot` `ambiguous_target` `unreachable` `window_unavailable` `timeout` `no_text`。
+- 拒绝码：`invalid_argument` `policy_denied` `takeover_unavailable` `mouse_inject_unavailable` `app_launch_denied` `stale_snapshot` `stale_screenshot` `ambiguous_target` `unreachable` `window_unavailable` `timeout` `no_text` `FOREGROUND_DENIED` `input_ineffective`。
 - 批量 `sequence` 每步都过策略门，`readonly` 下嵌套写动作会被逐项拒绝（不能借 `sequence` 绕过）。
 - 桥配置：`%LOCALAPPDATA%\win-do\policy.json` 改完下一次请求即生效；`audit.jsonl` 每次调用追加一行（文本只记长度不记内容）。环境变量 `WIN_DO_IDLE_MS`（默认 600000）、`WIN_DO_SOFT_IDLE_MS`（默认 20000，仅非接管态兜底）、`WIN_DO_NO_IDLE=1` 可用于测试。
 
@@ -81,7 +84,7 @@
 
 - `wscall.exe '<json>'`：发一条动作给桥；桥不在时自动拉起（默认端口 47823，冷启动约 3–5s；暖态单步 0.2–0.6s）。
 - `wscall.exe --warm`：只预热不执行动作——桥不在就拉起并等就绪，再发一次 `_ping` 确认能应答；返回 `{"ok":true,"warm":true,"already":false}`（已起则 `already:true`，秒回）。无副作用、不动窗口/预览，可与读 SKILL.md 并行发出，用来把桥冷启动藏进读文件的等待里。仅默认端口 47823 自动拉起；`--port N` 时只探测不拉起。
-- `wscall.exe --stop`：停桥 + helper + 动画器 + 预览窗；停后不要再调任何 `wscall` 动作（会重新拉桥）。
+- `wscall.exe --stop`：停桥 + helper + 动画器 + 虚拟指针 + 预览窗；**会等所有子进程退出后才返回 `stopped:true`**，返回后无需再等几秒；停后不要再调任何 `wscall` 动作（会重新拉桥）。
 - `wscall.exe --help`：用法速览。
 
 ## 组件地图（轻量说明）
